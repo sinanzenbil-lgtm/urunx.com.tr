@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useStockStore } from '@/lib/store';
 import { cn } from '@/lib/utils';
-import { LayoutDashboard, LogIn, LogOut, Search, Package, History, BarChart3, ShoppingCart, Users, RotateCcw, Settings, FileText } from 'lucide-react';
+import { LayoutDashboard, LogIn, LogOut, Search, Package, History, BarChart3, ShoppingCart, Users, RotateCcw, Settings, FileText, ScanBarcode } from 'lucide-react';
 import type { MenuRouteKey } from '@/types';
 import { effectiveMenuRoutes, pathnameMatchesRoute } from '@/lib/route-access';
 import { logoutSession } from '@/lib/auth-actions';
@@ -21,6 +21,7 @@ const iconByKey: Record<MenuRouteKey, typeof LayoutDashboard> = {
     urunler: Package,
     hareketler: History,
     ara: Search,
+    sayim: ScanBarcode,
     raporlar: BarChart3,
     ayarlar: Settings,
 };
@@ -36,6 +37,7 @@ const routes: { href: string; label: string; key: MenuRouteKey }[] = [
     { href: '/urunler', label: 'Ürün Listesi', key: 'urunler' },
     { href: '/hareketler', label: 'Hareketler', key: 'hareketler' },
     { href: '/ara', label: 'Stok Ara', key: 'ara' },
+    { href: '/sayim', label: 'Sayım', key: 'sayim' },
     { href: '/raporlar', label: 'Raporlar', key: 'raporlar' },
     { href: '/ayarlar', label: 'Ayarlar', key: 'ayarlar' },
 ];

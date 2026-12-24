@@ -189,6 +189,8 @@ export default function BackupCard({ user }: { user: User | null }) {
     { key: 'transactions', label: 'Stok hareketi', value: count('transactions') },
     { key: 'customers', label: 'Cari', value: count('customers') },
     { key: 'customer_payments', label: 'Tahsilat / Ödeme', value: count('customer_payments') },
+    { key: 'quotes', label: 'Teklif', value: count('quotes') },
+    { key: 'stock_counts', label: 'Sayım kaydı', value: count('stock_counts') },
     { key: 'members', label: 'Üye', value: count('members') },
     {
       key: 'images',
@@ -216,7 +218,7 @@ export default function BackupCard({ user }: { user: User | null }) {
       key: 'csv',
       icon: <FileSpreadsheet className="w-4 h-4 text-emerald-400" />,
       title: 'Excel tabloları (CSV)',
-      description: 'Ürünler, hareketler, cariler ve tahsilat/ödeme listeleri Excel ile açılabilir biçimde.',
+      description: 'Ürünler, hareketler, cariler, tahsilat/ödeme, teklif ve sayım listeleri Excel ile açılabilir biçimde.',
       size: sizes.csv,
     },
     {
@@ -244,7 +246,7 @@ export default function BackupCard({ user }: { user: User | null }) {
             Yedekleme
           </CardTitle>
           <p className="text-sm text-zinc-500">
-            Tüm sistem — ürünler, görseller, stok hareketleri, cariler, tahsilatlar ve ayarlar — tek bir ZIP
+            Tüm sistem — ürünler, görseller, stok hareketleri, cariler, tahsilatlar, teklifler, sayımlar ve ayarlar — tek bir ZIP
             paketi olarak bilgisayarınıza iner.
           </p>
         </div>
@@ -264,7 +266,7 @@ export default function BackupCard({ user }: { user: User | null }) {
 
       <CardContent className="space-y-5">
         {/* Sistem özeti */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
           {stats.map((stat) => (
             <div key={stat.key} className="rounded-md border border-zinc-800 bg-zinc-950/60 px-3 py-2">
               <div className="text-lg font-semibold text-white tabular-nums">{loading ? '…' : stat.value}</div>

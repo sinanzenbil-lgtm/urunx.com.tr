@@ -30,6 +30,7 @@ export function pathToMenuKey(pathname: string): MenuRouteKey | null {
     urunler: 'urunler',
     hareketler: 'hareketler',
     ara: 'ara',
+    sayim: 'sayim',
     raporlar: 'raporlar',
     ayarlar: 'ayarlar',
   };
@@ -48,6 +49,7 @@ export function hrefForMenuKey(key: MenuRouteKey): string {
     urunler: '/urunler',
     hareketler: '/hareketler',
     ara: '/ara',
+    sayim: '/sayim',
     raporlar: '/raporlar',
     ayarlar: '/ayarlar',
   };

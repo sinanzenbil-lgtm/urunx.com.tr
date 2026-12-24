@@ -181,6 +181,7 @@ export type MenuRouteKey =
     | 'urunler'
     | 'hareketler'
     | 'ara'
+    | 'sayim'
     | 'raporlar'
     | 'ayarlar';
 
@@ -195,12 +196,13 @@ export const ALL_MENU_KEYS: MenuRouteKey[] = [
     'urunler',
     'hareketler',
     'ara',
+    'sayim',
     'raporlar',
     'ayarlar',
 ];
 
 /** Sonradan eklenen menüler: eski tam yetkili hesaplara otomatik açılır */
-export const LATER_ADDED_MENU_KEYS: MenuRouteKey[] = ['teklif'];
+export const LATER_ADDED_MENU_KEYS: MenuRouteKey[] = ['teklif', 'sayim'];
 
 /** Her üyede yetkiden bağımsız açık olan menüler */
 export const ALWAYS_ON_MENU_KEYS: MenuRouteKey[] = ['teklif'];
@@ -216,9 +218,49 @@ export const MENU_ROUTE_OPTIONS: { key: MenuRouteKey; label: string }[] = [
     { key: 'urunler', label: 'Ürün Listesi' },
     { key: 'hareketler', label: 'Hareketler' },
     { key: 'ara', label: 'Stok Ara' },
+    { key: 'sayim', label: 'Sayım' },
     { key: 'raporlar', label: 'Raporlar' },
     { key: 'ayarlar', label: 'Ayarlar' },
 ];
+
+/**
+ * Sayım ekranında gösterilen ürün. Stok adedi ve fiyat bilerek yoktur:
+ * sayan kişi sistemdeki adedi görmeden sayar (kör sayım).
+ */
+export interface CountItem {
+    id: string;
+    name: string;
+    barcode: string;
+    stockCode: string;
+    brand: string;
+    image: string;
+    /** Bu ürün için bugün daha önce kaydedilen toplam sayım adedi */
+    countedToday: number;
+}
+
+/** Tek bir sayım kaydı (her "Kaydet" bir satır). */
+export interface StockCountEntry {
+    id: string;
+    /** Sayım günü, Türkiye saatiyle: YYYY-AA-GG */
+    day: string;
+    itemId: string | null;
+    name: string;
+    barcode: string;
+    stockCode: string;
+    brand: string;
+    quantity: number;
+    countedBy: string;
+    createdAt: string;
+}
+
+/** Geçmiş Sayımlar listesindeki bir gün. */
+export interface StockCountDay {
+    day: string;
+    entryCount: number;
+    productCount: number;
+    totalQuantity: number;
+    lastAt: string;
+}
 
 export interface User {
     id?: string;

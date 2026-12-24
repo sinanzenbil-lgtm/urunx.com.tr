@@ -7,14 +7,39 @@
  */
 import { sql } from './db';
 import type { ZipEntryInput } from './zip-stream';
-import type { BackupOptions } from '@/types';
+import { QUOTE_STATUS_OPTIONS, type BackupOptions } from '@/types';
 import { RESTORE_SCRIPT } from './backup-restore-script';
 
-export const BACKUP_FORMAT_VERSION = 1;
+/** 2: teklif tabloları (quotes, quote_items, quote_settings) ve sayımlar (stock_counts) pakete eklendi. */
+export const BACKUP_FORMAT_VERSION = 2;
+
+/**
+ * Teklif tabloları uygulamada ilk kullanımda oluşturulur (lib/quotes.ts); Teklif ekranı
+ * hiç açılmamış bir kurulumda bulunmayabilir. Yoksa pakete eklenmez, uyarı da üretilmez.
+ */
+const QUOTE_TABLES = ['quotes', 'quote_items', 'quote_settings'] as const;
+
+/** Sayım kayıtları (lib/stock-counts.ts). O da ilk kullanımda oluşturulur; başka tabloya bağı yoktur. */
+const COUNT_TABLE = 'stock_counts' as const;
+
+/** Veritabanında bulunmayabilen tablolar: yoksa pakete eklenmez, uyarı da üretilmez. */
+const OPTIONAL_TABLES: readonly string[] = [...QUOTE_TABLES, COUNT_TABLE];
 
 /** Yedeklenen tablolar (silme/ekleme sırası FK'lere göre ayarlanır). */
-const BACKUP_TABLES = ['customers', 'items', 'transactions', 'customer_payments', 'company_settings', 'members'] as const;
+const BACKUP_TABLES = [
+  'customers',
+  'items',
+  'transactions',
+  'customer_payments',
+  'company_settings',
+  'members',
+  ...QUOTE_TABLES,
+  COUNT_TABLE,
+] as const;
 
+const QUOTE_STATUS_LABELS: Record<string, string> = Object.fromEntries(
+  QUOTE_STATUS_OPTIONS.map((option) => [option.key, option.label])
+);
 
 const PAGE_ITEMS = 500;
 const PAGE_ROWS = 2000;
@@ -247,6 +272,32 @@ const settingsPage: PageFetcher = (lastId, limit) =>
 const membersPage: PageFetcher = (lastId, limit) =>
   sql`SELECT * FROM members WHERE id > ${lastId} ORDER BY id LIMIT ${limit}`;
 
+const quotesPage: PageFetcher = (lastId, limit) =>
+  sql`SELECT * FROM quotes WHERE id > ${lastId} ORDER BY id LIMIT ${limit}`;
+
+const quotesDetailPage: PageFetcher = (lastId, limit) =>
+  sql`SELECT q.id, q.quote_no, q.date, q.valid_until, q.status, q.customer_code, q.customer_name,
+             q.subtotal, q.vat_total, q.grand_total, q.note,
+             (SELECT COUNT(*)::int FROM quote_items qi WHERE qi.quote_id = q.id) AS item_count
+      FROM quotes q
+      WHERE q.id > ${lastId} ORDER BY q.id LIMIT ${limit}`;
+
+const quoteItemsPage: PageFetcher = (lastId, limit) =>
+  sql`SELECT * FROM quote_items WHERE id > ${lastId} ORDER BY id LIMIT ${limit}`;
+
+const quoteItemsDetailPage: PageFetcher = (lastId, limit) =>
+  sql`SELECT qi.id, q.quote_no, qi.sort_order, qi.name, qi.stock_code, qi.barcode, qi.brand, qi.quantity,
+             qi.buy_price, qi.unit_price, qi.vat_rate, qi.line_subtotal, qi.line_vat, qi.line_total
+      FROM quote_items qi
+      LEFT JOIN quotes q ON q.id = qi.quote_id
+      WHERE qi.id > ${lastId} ORDER BY qi.id LIMIT ${limit}`;
+
+const quoteSettingsPage: PageFetcher = (lastId, limit) =>
+  sql`SELECT * FROM quote_settings WHERE id > ${lastId} ORDER BY id LIMIT ${limit}`;
+
+const stockCountsPage: PageFetcher = (lastId, limit) =>
+  sql`SELECT * FROM stock_counts WHERE id > ${lastId} ORDER BY id LIMIT ${limit}`;
+
 async function fetchCompanySettings(): Promise<Row | null> {
   try {
     const rows = (await sql`SELECT * FROM company_settings ORDER BY updated_at DESC LIMIT 1`) as Row[];
@@ -263,6 +314,10 @@ const COUNT_QUERIES: Record<string, () => Promise<unknown>> = {
   customer_payments: () => sql`SELECT COUNT(*)::int AS c FROM customer_payments`,
   company_settings: () => sql`SELECT COUNT(*)::int AS c FROM company_settings`,
   members: () => sql`SELECT COUNT(*)::int AS c FROM members`,
+  quotes: () => sql`SELECT COUNT(*)::int AS c FROM quotes`,
+  quote_items: () => sql`SELECT COUNT(*)::int AS c FROM quote_items`,
+  quote_settings: () => sql`SELECT COUNT(*)::int AS c FROM quote_settings`,
+  stock_counts: () => sql`SELECT COUNT(*)::int AS c FROM stock_counts`,
 };
 
 /** Tablo başına kayıt sayısı. Tablo yoksa -1 döner (kurulum yapılmamış olabilir). */
@@ -277,6 +332,21 @@ export async function fetchTableCounts(): Promise<Record<string, number>> {
     }
   }
   return counts;
+}
+
+/**
+ * Yedek tablolarından veritabanında gerçekten bulunanlar. Sayaçlardaki -1 "tablo yok" ile
+ * "sorgu hata verdi"yi ayırt etmez; isteğe bağlı tabloları pakete koyup koymamaya bununla
+ * karar verilir ki geçici bir hata yüzünden veri sessizce paket dışında kalmasın.
+ */
+async function fetchExistingTables(): Promise<Set<string>> {
+  const rows = (await sql`
+    SELECT table_name
+    FROM information_schema.tables
+    WHERE table_schema = 'public'
+      AND table_name = ANY(${BACKUP_TABLES as unknown as string[]})
+  `) as Row[];
+  return new Set(rows.map((r) => String(r.table_name)));
 }
 
 /* ------------------------------------------------------------------ */
@@ -329,7 +399,10 @@ export async function readBackupOverview(): Promise<BackupOverview> {
   const itemsTextBytes = Number(images.text_bytes) || 0;
   const rowCount = (table: string) => Math.max(0, counts[table] || 0);
   const transactionsBytes = rowCount('transactions') * 180;
-  const othersBytes = (rowCount('customers') + rowCount('customer_payments') + rowCount('members')) * 220;
+  const othersBytes =
+    (rowCount('customers') + rowCount('customer_payments') + rowCount('members') + rowCount('quote_items') + rowCount('stock_counts')) *
+      220 +
+    rowCount('quotes') * 400;
 
   return {
     counts,
@@ -518,6 +591,7 @@ async function* sqlDumpStream(ctx: BackupContext): AsyncGenerator<string> {
   const schema = await readSchema();
   const columnsOf = (table: string) => schema.filter((c) => c.table === table);
   const includeMembers = ctx.options.members;
+  const isOptional = (table: string) => OPTIONAL_TABLES.includes(table);
 
   yield `-- =====================================================================\n`;
   yield `-- URUNX STOK TAKİP — TAM SİSTEM YEDEĞİ (SQL geri yükleme dosyası)\n`;
@@ -537,12 +611,19 @@ async function* sqlDumpStream(ctx: BackupContext): AsyncGenerator<string> {
     if (table === 'members' && !includeMembers) continue;
     const columns = columnsOf(table);
     if (!columns.length) {
-      ctx.stats.warnings.push(`${table} tablosu veritabanında bulunamadı, SQL dosyasına eklenmedi.`);
+      if (!isOptional(table)) {
+        ctx.stats.warnings.push(`${table} tablosu veritabanında bulunamadı, SQL dosyasına eklenmedi.`);
+      }
       continue;
     }
     yield createTableStatement(table, columns);
   }
   yield `\n-- --- Mevcut kayıtların temizlenmesi ---------------------------------\n`;
+  // Teklif ve sayım tabloları yalnızca kaynakta varsa (yukarıda oluşturulduysa) temizlenir;
+  // teklifler ürün ve carilere bağlı olduğu için onlardan önce silinir.
+  for (const table of ['quote_items', 'quotes', 'quote_settings', COUNT_TABLE]) {
+    if (columnsOf(table).length) yield `DELETE FROM ${quoteIdent(table)};\n`;
+  }
   yield `DELETE FROM "transactions";\n`;
   yield `DELETE FROM "customer_payments";\n`;
   yield `DELETE FROM "items";\n`;
@@ -561,6 +642,13 @@ async function* sqlDumpStream(ctx: BackupContext): AsyncGenerator<string> {
   if (includeMembers) {
     tableSources.push({ table: 'members', rows: pagedRows(membersPage, PAGE_ROWS), batch: 50 });
   }
+  // Teklifler cari ve ürünlerden sonra yazılır (FK); tablo yoksa aşağıdaki döngü atlar
+  tableSources.push(
+    { table: 'quotes', rows: pagedRows(quotesPage, PAGE_ROWS), batch: 100 },
+    { table: 'quote_items', rows: pagedRows(quoteItemsPage, PAGE_ROWS), batch: 100 },
+    { table: 'quote_settings', rows: pagedRows(quoteSettingsPage, PAGE_ROWS), batch: 1 },
+    { table: COUNT_TABLE, rows: pagedRows(stockCountsPage, PAGE_ROWS), batch: 100 }
+  );
 
   for (const source of tableSources) {
     const columns = columnsOf(source.table).map((c) => c.column);
@@ -588,7 +676,7 @@ function readmeText(ctx: BackupContext): string {
     'PAKET İÇERİĞİ',
     '-------------',
     'veri/                  Tüm tabloların JSON kopyası (ürünler, hareketler, cariler,',
-    '                       tahsilat/ödemeler, şirket ayarları' + (o.members ? ', üyeler' : '') + ').',
+    '                       tahsilat/ödemeler, teklifler, sayımlar, şirket ayarları' + (o.members ? ', üyeler' : '') + ').',
   ];
   if (o.images) {
     lines.push(
@@ -663,6 +751,7 @@ export function createBackupContext(options: BackupOptions, createdBy: string): 
 export async function* backupEntries(ctx: BackupContext): AsyncGenerator<ZipEntryInput> {
   ctx.settings = await fetchCompanySettings();
   ctx.stats.counts = await fetchTableCounts();
+  const existing = await fetchExistingTables();
 
   const index: ImageIndex = { files: new Map(), externalById: new Map(), external: [] };
 
@@ -710,6 +799,21 @@ export async function* backupEntries(ctx: BackupContext): AsyncGenerator<ZipEntr
 
   if (ctx.options.members) {
     yield streamed(ctx, 'veri/uyeler.json', jsonArrayStream(pagedRows(membersPage, PAGE_ROWS)));
+  }
+
+  // Teklifler: tablo varsa (kayıt olmasa bile) dosya yazılır; geri yükleme betiği
+  // dosyanın varlığına bakarak hedefteki teklifleri yedekteki hale getirir.
+  if (existing.has('quotes')) {
+    yield streamed(ctx, 'veri/teklifler.json', jsonArrayStream(pagedRows(quotesPage, PAGE_ROWS)));
+  }
+  if (existing.has('quote_items')) {
+    yield streamed(ctx, 'veri/teklif-kalemleri.json', jsonArrayStream(pagedRows(quoteItemsPage, PAGE_ROWS)));
+  }
+  if (existing.has('quote_settings')) {
+    yield streamed(ctx, 'veri/teklif-ayarlari.json', jsonArrayStream(pagedRows(quoteSettingsPage, PAGE_ROWS)));
+  }
+  if (existing.has(COUNT_TABLE)) {
+    yield streamed(ctx, 'veri/sayimlar.json', jsonArrayStream(pagedRows(stockCountsPage, PAGE_ROWS)));
   }
 
   /* ---- tablolar/ (Excel) ---- */
@@ -799,6 +903,84 @@ export async function* backupEntries(ctx: BackupContext): AsyncGenerator<ZipEntr
         })()
       )
     );
+
+    if (existing.has('quotes') && existing.has('quote_items')) {
+      yield streamed(
+        ctx,
+        'tablolar/teklifler.csv',
+        csvStream(
+          ['Teklif No', 'Tarih', 'Geçerlilik', 'Durum', 'Cari Kodu', 'Cari Adı', 'Kalem Sayısı', 'Ara Toplam', 'KDV', 'Genel Toplam', 'Not'],
+          (async function* () {
+            for await (const row of pagedRows(quotesDetailPage, PAGE_ROWS)) {
+              yield [
+                row.quote_no,
+                trDateTime(row.date),
+                trDateTime(row.valid_until),
+                QUOTE_STATUS_LABELS[String(row.status)] || row.status,
+                row.customer_code,
+                row.customer_name,
+                Number(row.item_count) || 0,
+                trNumber(row.subtotal),
+                trNumber(row.vat_total),
+                trNumber(row.grand_total),
+                row.note,
+              ];
+            }
+          })()
+        )
+      );
+
+      yield streamed(
+        ctx,
+        'tablolar/teklif-kalemleri.csv',
+        csvStream(
+          ['Teklif No', 'Sıra', 'Ürün', 'Stok Kodu', 'Barkod', 'Marka', 'Miktar', 'Alış Fiyatı', 'Birim Fiyat', 'KDV %', 'Ara Toplam', 'KDV Tutarı', 'Satır Toplamı'],
+          (async function* () {
+            for await (const row of pagedRows(quoteItemsDetailPage, PAGE_ROWS)) {
+              yield [
+                row.quote_no,
+                Number(row.sort_order) || 0,
+                row.name,
+                row.stock_code,
+                row.barcode,
+                row.brand,
+                Number(row.quantity) || 0,
+                trNumber(row.buy_price),
+                trNumber(row.unit_price),
+                trNumber(row.vat_rate),
+                trNumber(row.line_subtotal),
+                trNumber(row.line_vat),
+                trNumber(row.line_total),
+              ];
+            }
+          })()
+        )
+      );
+    }
+
+    if (existing.has(COUNT_TABLE)) {
+      yield streamed(
+        ctx,
+        'tablolar/sayimlar.csv',
+        csvStream(
+          ['Sayım Günü', 'Kayıt Zamanı', 'Ürün', 'Stok Kodu', 'Barkod', 'Marka', 'Sayılan Adet', 'Sayan'],
+          (async function* () {
+            for await (const row of pagedRows(stockCountsPage, PAGE_ROWS)) {
+              yield [
+                row.count_day,
+                trDateTime(row.created_at),
+                row.item_name,
+                row.stock_code,
+                row.barcode,
+                row.brand,
+                Number(row.quantity) || 0,
+                row.counted_by,
+              ];
+            }
+          })()
+        )
+      );
+    }
   }
 
   /* ---- sql/ ---- */
