@@ -223,6 +223,15 @@ export const MENU_ROUTE_OPTIONS: { key: MenuRouteKey; label: string }[] = [
     { key: 'ayarlar', label: 'Ayarlar' },
 ];
 
+/** Bir ürünün bugünkü sayımı. Aynı ürün aynı gün yalnızca bir kez sayılabilir. */
+export interface TodayCount {
+    /** Sayım günü, Türkiye saatiyle: YYYY-AA-GG */
+    day: string;
+    quantity: number;
+    countedBy: string;
+    countedAt: string;
+}
+
 /**
  * Sayım ekranında gösterilen ürün. Stok adedi ve fiyat bilerek yoktur:
  * sayan kişi sistemdeki adedi görmeden sayar (kör sayım).
@@ -234,8 +243,8 @@ export interface CountItem {
     stockCode: string;
     brand: string;
     image: string;
-    /** Bu ürün için bugün daha önce kaydedilen toplam sayım adedi */
-    countedToday: number;
+    /** Ürün bugün sayıldıysa o sayım; sayılmadıysa null */
+    todayCount: TodayCount | null;
 }
 
 /** Tek bir sayım kaydı (her "Kaydet" bir satır). */
@@ -251,6 +260,17 @@ export interface StockCountEntry {
     quantity: number;
     countedBy: string;
     createdAt: string;
+}
+
+/**
+ * Geçmiş Sayımlar'daki satır: sayım kaydı + stok karşılaştırması. Stok bilgisi yalnızca
+ * bu ekrana gönderilir; sayım yapılan ekranda (kör sayım) kullanılmaz.
+ */
+export interface StockCountReportEntry extends StockCountEntry {
+    /** Kaydedildiği andaki sistem stoğu; bu bilgi tutulmadan önceki kayıtlarda null */
+    stockAtCount: number | null;
+    /** Şu anki sistem stoğu; ürün silinmişse null */
+    currentStock: number | null;
 }
 
 /** Geçmiş Sayımlar listesindeki bir gün. */

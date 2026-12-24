@@ -6,11 +6,12 @@
  * Açılınca kamera kendiliğinden başlar ve ekranın üst yarısında durur. Barkod okununca
  * ürün bilgisi ve tuş takımı alttan açılır; adet girilip Kaydet'e basılınca sayım kaydı
  * oluşur. Sistemdeki stok adedi bu ekranda hiç gösterilmez ve sayım stok adedini değiştirmez.
+ * Bir ürün aynı gün yalnızca bir kez sayılabilir; ikinci okutmada kırmızı uyarı çıkar.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { Check, Delete, History, Loader2, Package, Search, X } from 'lucide-react';
+import { AlertTriangle, Check, Delete, History, Loader2, Package, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import BarcodeScanner, { vibrateIfAllowed } from '@/components/barcode-scanner';
 import { Button } from '@/components/ui/button';
@@ -18,9 +19,11 @@ import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import * as countActions from '@/lib/stock-counts';
 import { formatCountNumber, formatCountTime } from '@/lib/stock-count-format';
-import type { CountItem, StockCountEntry } from '@/types';
+import type { CountItem, StockCountEntry, TodayCount } from '@/types';
 
 const MAX_DIGITS = 6;
+/** Ürün bugün zaten sayılmışsa verilen uyarı titreşimi */
+const WARNING_VIBRATION = [150, 80, 150];
 const DIGIT_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
 function actionErrorText(error: string | undefined, fallback: string): string {
@@ -44,6 +47,24 @@ function ItemSummary({ item }: { item: CountItem }) {
         <div className="line-clamp-2 text-base font-semibold leading-snug text-white">{item.name}</div>
         {details ? <div className="mt-0.5 truncate text-sm text-zinc-400">{details}</div> : null}
         {item.barcode ? <div className="truncate font-mono text-xs text-zinc-500">{item.barcode}</div> : null}
+      </div>
+    </div>
+  );
+}
+
+/** Kırmızı uyarı: ürün bugün sayılmış, ikinci kez sayılamaz. */
+function AlreadyCountedAlert({ count }: { count: TodayCount }) {
+  const details = [
+    `${formatCountNumber(count.quantity)} adet`,
+    formatCountTime(count.countedAt) ? `saat ${formatCountTime(count.countedAt)}` : '',
+    count.countedBy,
+  ].filter(Boolean);
+  return (
+    <div role="alert" className="flex items-start gap-3 rounded-lg bg-rose-600 p-4 text-white">
+      <AlertTriangle className="mt-0.5 h-7 w-7 shrink-0" />
+      <div className="min-w-0">
+        <div className="text-lg font-bold leading-snug">Bu ürün bugün sayılmıştır</div>
+        <div className="mt-0.5 text-sm font-medium tabular-nums">{details.join(' · ')}</div>
       </div>
     </div>
   );
@@ -93,6 +114,7 @@ export default function SayimPage() {
     setChoices([]);
     setQuantity('');
     setSelected(item);
+    if (item.todayCount) vibrateIfAllowed(WARNING_VIBRATION);
   }, []);
 
   const closeSheet = useCallback(() => {
@@ -119,6 +141,7 @@ export default function SayimPage() {
           return;
         }
         setManualCode('');
+        toast.dismiss(); // önceki ürünün bildirimi telefonda alttaki düğmeleri kapatmasın
         if (res.items.length === 1) openItem(res.items[0]);
         else setChoices(res.items);
       } catch {
@@ -141,13 +164,20 @@ export default function SayimPage() {
   const backspace = useCallback(() => setQuantity((current) => current.slice(0, -1)), []);
 
   const save = useCallback(async () => {
-    if (!selected || saving || quantity === '') return;
+    if (!selected || selected.todayCount || saving || quantity === '') return;
     const value = Number.parseInt(quantity, 10);
     if (!Number.isInteger(value) || value < 0) return;
     setSaving(true);
     try {
       const res = await countActions.saveStockCount({ itemId: selected.id, quantity: value });
       const entry = res.entry;
+      if (res.alreadyCounted) {
+        // Bu arada başka biri aynı ürünü saymış: tuş takımı yerine kırmızı uyarı göster
+        setQuantity('');
+        setSelected({ ...selected, todayCount: res.alreadyCounted });
+        vibrateIfAllowed(WARNING_VIBRATION);
+        return;
+      }
       if (!res.success || !entry) {
         toast.error(actionErrorText(res.error, 'Kaydedilemedi'));
         return;
@@ -169,6 +199,14 @@ export default function SayimPage() {
     if (!selected) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (selected.todayCount) {
+        // Uyarı ekranı: rakamlar işlemez, yalnızca kapatılabilir
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closeSheet();
+        }
+        return;
+      }
       if (/^[0-9]$/.test(event.key)) {
         event.preventDefault();
         pressDigit(event.key);
@@ -267,17 +305,30 @@ export default function SayimPage() {
           className="fixed inset-0 z-[70] flex items-end justify-center bg-black/55"
           role="dialog"
           aria-modal="true"
-          aria-label={selected ? 'Sayılan adedi girin' : 'Ürün seçin'}
+          aria-label={selected?.todayCount ? 'Bu ürün bugün sayılmıştır' : selected ? 'Sayılan adedi girin' : 'Ürün seçin'}
         >
           <div className="max-h-[92dvh] w-full max-w-xl overflow-y-auto rounded-t-2xl border border-b-0 border-zinc-700 bg-zinc-950 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl">
-            {selected ? (
+            {selected?.todayCount ? (
+              <div className="space-y-3">
+                <AlreadyCountedAlert count={selected.todayCount} />
+                <ItemSummary item={selected} />
+                <p className="text-sm text-zinc-400">
+                  Aynı ürün aynı gün ikinci kez sayılamaz. Adet yanlışsa önce bugünkü kaydı silin, sonra barkodu yeniden okutun.
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <Link href={`/sayim/gecmis/${selected.todayCount.day}`} className="block">
+                    <Button type="button" variant="outline" className="h-14 w-full border-zinc-700 text-base">
+                      Bugünkü kaydı gör
+                    </Button>
+                  </Link>
+                  <Button type="button" onClick={closeSheet} className="h-14 text-lg">
+                    Tamam
+                  </Button>
+                </div>
+              </div>
+            ) : selected ? (
               <div className="space-y-3">
                 <ItemSummary item={selected} />
-                {selected.countedToday > 0 ? (
-                  <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                    Bu ürün için bugün {formatCountNumber(selected.countedToday)} adet kaydedilmiş. Yeni kayıt buna eklenir.
-                  </div>
-                ) : null}
                 <div>
                   <div className="mb-1 text-xs font-medium uppercase tracking-wide text-zinc-500">Sayılan adet</div>
                   <div
@@ -330,6 +381,12 @@ export default function SayimPage() {
                       className="block w-full rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-left transition-colors hover:border-zinc-600 active:bg-zinc-800"
                     >
                       <ItemSummary item={item} />
+                      {item.todayCount ? (
+                        <span className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-2 py-1 text-xs font-semibold text-white">
+                          <AlertTriangle className="h-3.5 w-3.5" />
+                          Bugün sayıldı
+                        </span>
+                      ) : null}
                     </button>
                   ))}
                 </div>

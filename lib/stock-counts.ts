@@ -10,9 +10,8 @@
  */
 
 import { sql } from './db';
-import { v4 as uuidv4 } from 'uuid';
 import { requireSession } from './session';
-import type { CountItem, StockCountDay, StockCountEntry } from '@/types';
+import type { CountItem, StockCountDay, StockCountEntry, StockCountReportEntry, TodayCount } from '@/types';
 
 type Row = Record<string, unknown>;
 
@@ -32,6 +31,13 @@ function toIso(v: unknown): string {
     return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
 }
 
+/** 0 ile "bilinmiyor" karışmasın: boş değer null kalır. */
+function toIntOrNull(v: unknown): number | null {
+    if (v === null || v === undefined) return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+}
+
 let schemaReady: Promise<void> | null = null;
 
 async function createStockCountsSchema(): Promise<void> {
@@ -46,9 +52,12 @@ async function createStockCountsSchema(): Promise<void> {
             brand TEXT,
             quantity INTEGER NOT NULL DEFAULT 0,
             counted_by TEXT,
-            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            stock_at_count INTEGER
         );
     `;
+    // Sayım anındaki sistem stoğu sonradan eklendi; önceki kayıtlarda boş (NULL) kalır
+    await sql`ALTER TABLE stock_counts ADD COLUMN IF NOT EXISTS stock_at_count INTEGER`;
     await sql`CREATE INDEX IF NOT EXISTS stock_counts_day_idx ON stock_counts(count_day, created_at)`;
     await sql`CREATE INDEX IF NOT EXISTS stock_counts_item_day_idx ON stock_counts(item_id, count_day)`;
 }
@@ -94,6 +103,17 @@ function mapEntry(row: Row): StockCountEntry {
     };
 }
 
+/** today_* sütunlarından ürünün bugünkü sayımını çıkarır; bugün sayılmadıysa null. */
+function mapTodayCount(row: Row | undefined): TodayCount | null {
+    if (!row || !(Number(row.today_entries) > 0)) return null;
+    return {
+        day: String(row.today_day || ''),
+        quantity: Number(row.today_quantity) || 0,
+        countedBy: String(row.today_counted_by || ''),
+        countedAt: toIso(row.today_counted_at),
+    };
+}
+
 /**
  * Okutulan kodun eşleşebileceği barkod yazımları. Aynı etiket okuyucuya göre 12 haneli
  * (UPC-A) ya da başına 0 eklenmiş 13 haneli (EAN-13) gelebilir; ürün kartında hangisi
@@ -120,14 +140,18 @@ export async function findCountItems(rawCode: string): Promise<{ success: boolea
         await ensureStockCountsSchema();
         const candidates = barcodeCandidates(code);
         const rows = (await sql`
-            SELECT i.id, i.name, i.barcode, i.stock_code, i.brand, i.image,
-                   COALESCE((
-                       SELECT SUM(sc.quantity)
-                       FROM stock_counts sc
-                       WHERE sc.item_id = i.id
-                         AND sc.count_day = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Istanbul', 'YYYY-MM-DD')
-                   ), 0)::int AS counted_today
+            SELECT i.id, i.name, i.barcode, i.stock_code, i.brand, i.image, tc.*
             FROM items i
+            CROSS JOIN LATERAL (
+                SELECT COUNT(*)::int AS today_entries,
+                       COALESCE(SUM(sc.quantity), 0)::int AS today_quantity,
+                       MAX(sc.count_day) AS today_day,
+                       MAX(sc.created_at) AS today_counted_at,
+                       (array_agg(sc.counted_by ORDER BY sc.created_at DESC))[1] AS today_counted_by
+                FROM stock_counts sc
+                WHERE sc.item_id = i.id
+                  AND sc.count_day = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Istanbul', 'YYYY-MM-DD')
+            ) tc
             WHERE btrim(i.barcode) = ANY(${candidates})
                OR lower(btrim(i.stock_code)) = lower(${code})
             ORDER BY (btrim(i.barcode) = ${code}) DESC, i.name
@@ -142,7 +166,7 @@ export async function findCountItems(rawCode: string): Promise<{ success: boolea
                 stockCode: String(row.stock_code || '').trim(),
                 brand: String(row.brand || ''),
                 image: String(row.image || ''),
-                countedToday: Number(row.counted_today) || 0,
+                todayCount: mapTodayCount(row),
             })),
         };
     } catch (error) {
@@ -153,12 +177,17 @@ export async function findCountItems(rawCode: string): Promise<{ success: boolea
 
 /**
  * Bir sayım kaydı ekler. Ürün bilgisi istemciden değil veritabanından alınır.
- * Stok adedi DEĞİŞMEZ; yalnızca stock_counts tablosuna bir satır yazılır.
+ * Stok adedi DEĞİŞMEZ; yalnızca stock_counts tablosuna bir satır yazılır. O andaki sistem
+ * stoğu da aynı komutla kayda işlenir ama yanıtta dönmez (sayan kişi stoğu görmez).
+ *
+ * Aynı ürün aynı gün yalnızca bir kez sayılabilir. Kaydın kimliği "gün:ürün" olduğu için
+ * iki kişi aynı anda kaydetse bile birincil anahtar yalnızca birine izin verir. Ürün o gün
+ * sayılmışsa kayıt yapılmaz, mevcut sayım alreadyCounted ile döner.
  */
 export async function saveStockCount(input: {
     itemId: string;
     quantity: number;
-}): Promise<{ success: boolean; entry?: StockCountEntry; countedToday?: number; error?: string }> {
+}): Promise<{ success: boolean; entry?: StockCountEntry; alreadyCounted?: TodayCount; error?: string }> {
     try {
         const session = await requireSession();
         const itemId = String(input?.itemId ?? '').trim();
@@ -168,25 +197,33 @@ export async function saveStockCount(input: {
             return { success: false, error: 'Geçersiz adet' };
         }
         await ensureStockCountsSchema();
-        const id = uuidv4();
         const rows = (await sql`
-            INSERT INTO stock_counts (id, count_day, item_id, barcode, stock_code, item_name, brand, quantity, counted_by)
-            SELECT ${id}::text,
-                   to_char(CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Istanbul', 'YYYY-MM-DD'),
+            INSERT INTO stock_counts (id, count_day, item_id, barcode, stock_code, item_name, brand, quantity, counted_by, stock_at_count)
+            SELECT d.day || ':' || i.id, d.day,
                    i.id, btrim(i.barcode), btrim(i.stock_code), i.name, i.brand,
-                   ${quantity}::int, ${session.username}::text
+                   ${quantity}::int, ${session.username}::text, COALESCE(i.quantity, 0)
             FROM items i
+            CROSS JOIN (SELECT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Istanbul', 'YYYY-MM-DD') AS day) d
             WHERE i.id = ${itemId}
+              AND NOT EXISTS (SELECT 1 FROM stock_counts sc WHERE sc.item_id = i.id AND sc.count_day = d.day)
+            ON CONFLICT (id) DO NOTHING
             RETURNING id, count_day, item_id, barcode, stock_code, item_name, brand, quantity, counted_by, created_at
         `) as Row[];
-        if (!rows.length) return { success: false, error: 'Ürün bulunamadı' };
-        const entry = mapEntry(rows[0]);
-        const totals = (await sql`
-            SELECT COALESCE(SUM(quantity), 0)::int AS total
+        if (rows.length) return { success: true, entry: mapEntry(rows[0]) };
+
+        const counted = (await sql`
+            SELECT COUNT(*)::int AS today_entries,
+                   COALESCE(SUM(quantity), 0)::int AS today_quantity,
+                   MAX(count_day) AS today_day,
+                   MAX(created_at) AS today_counted_at,
+                   (array_agg(counted_by ORDER BY created_at DESC))[1] AS today_counted_by
             FROM stock_counts
-            WHERE item_id = ${itemId} AND count_day = ${entry.day}
+            WHERE item_id = ${itemId}
+              AND count_day = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Istanbul', 'YYYY-MM-DD')
         `) as Row[];
-        return { success: true, entry, countedToday: Number(totals[0]?.total) || 0 };
+        const alreadyCounted = mapTodayCount(counted[0]);
+        if (alreadyCounted) return { success: false, alreadyCounted, error: 'Bu ürün bugün sayılmıştır' };
+        return { success: false, error: 'Ürün bulunamadı' };
     } catch (error) {
         console.error('Error saving stock count:', error);
         return { success: false, error: safeActionError(error) };
@@ -227,6 +264,7 @@ export async function getStockCountDays(): Promise<{ success: boolean; days: Sto
 
 /**
  * Bir günün sayım kayıtları, en yeni en üstte. Gün verilmezse bugün (Türkiye saatiyle).
+ * Sayım ekranı kullanır; stok bilgisi bilerek dönmez (bkz. getStockCountReport).
  */
 export async function getStockCountsByDay(
     day?: string
@@ -253,6 +291,41 @@ export async function getStockCountsByDay(
     } catch (error) {
         console.error('Error listing stock counts:', error);
         return { success: false, day: '', entries: [], error: safeActionError(error) };
+    }
+}
+
+/**
+ * Geçmiş Sayımlar: bir günün kayıtları, sayım anındaki ve şu anki sistem stoğuyla birlikte.
+ */
+export async function getStockCountReport(
+    day: string
+): Promise<{ success: boolean; entries: StockCountReportEntry[]; error?: string }> {
+    try {
+        await requireSession();
+        const target = String(day ?? '').trim();
+        if (!DAY_PATTERN.test(target)) return { success: false, entries: [], error: 'Geçersiz tarih' };
+        await ensureStockCountsSchema();
+        const rows = (await sql`
+            SELECT sc.id, sc.count_day, sc.item_id, sc.barcode, sc.stock_code, sc.item_name, sc.brand,
+                   sc.quantity, sc.counted_by, sc.created_at, sc.stock_at_count,
+                   CASE WHEN i.id IS NULL THEN NULL ELSE COALESCE(i.quantity, 0) END AS current_stock
+            FROM stock_counts sc
+            LEFT JOIN items i ON i.id = sc.item_id
+            WHERE sc.count_day = ${target}
+            ORDER BY sc.created_at DESC, sc.id
+            LIMIT 20000
+        `) as Row[];
+        return {
+            success: true,
+            entries: rows.map((row) => ({
+                ...mapEntry(row),
+                stockAtCount: toIntOrNull(row.stock_at_count),
+                currentStock: toIntOrNull(row.current_stock),
+            })),
+        };
+    } catch (error) {
+        console.error('Error loading stock count report:', error);
+        return { success: false, entries: [], error: safeActionError(error) };
     }
 }
 

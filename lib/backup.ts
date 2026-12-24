@@ -963,7 +963,7 @@ export async function* backupEntries(ctx: BackupContext): AsyncGenerator<ZipEntr
         ctx,
         'tablolar/sayimlar.csv',
         csvStream(
-          ['Sayım Günü', 'Kayıt Zamanı', 'Ürün', 'Stok Kodu', 'Barkod', 'Marka', 'Sayılan Adet', 'Sayan'],
+          ['Sayım Günü', 'Kayıt Zamanı', 'Ürün', 'Stok Kodu', 'Barkod', 'Marka', 'Sayılan Adet', 'Sayım Günü Stok', 'Sayan'],
           (async function* () {
             for await (const row of pagedRows(stockCountsPage, PAGE_ROWS)) {
               yield [
@@ -974,6 +974,7 @@ export async function* backupEntries(ctx: BackupContext): AsyncGenerator<ZipEntr
                 row.barcode,
                 row.brand,
                 Number(row.quantity) || 0,
+                row.stock_at_count ?? '',
                 row.counted_by,
               ];
             }
