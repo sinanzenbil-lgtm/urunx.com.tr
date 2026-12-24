@@ -24,6 +24,14 @@ import type { CountItem, StockCountEntry, TodayCount } from '@/types';
 const MAX_DIGITS = 6;
 /** Ürün bugün zaten sayılmışsa verilen uyarı titreşimi */
 const WARNING_VIBRATION = [150, 80, 150];
+/** Birden fazla ürün bulununca gösterilen seçim listesi */
+interface ItemChoices {
+  items: CountItem[];
+  byName: boolean;
+  hasMore: boolean;
+}
+
+const NO_CHOICES: ItemChoices = { items: [], byName: false, hasMore: false };
 const DIGIT_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
 function actionErrorText(error: string | undefined, fallback: string): string {
@@ -44,7 +52,8 @@ function ItemSummary({ item }: { item: CountItem }) {
         )}
       </div>
       <div className="min-w-0 flex-1">
-        <div className="line-clamp-2 text-base font-semibold leading-snug text-white">{item.name}</div>
+        {/* Ad kısaltılmaz: beden/numara çoğunlukla adın sonunda yazar */}
+        <div className="break-words text-base font-semibold leading-snug text-white">{item.name}</div>
         {details ? <div className="mt-0.5 truncate text-sm text-zinc-400">{details}</div> : null}
         {item.barcode ? <div className="truncate font-mono text-xs text-zinc-500">{item.barcode}</div> : null}
       </div>
@@ -85,7 +94,7 @@ function KeypadButton({ className, ...props }: React.ButtonHTMLAttributes<HTMLBu
 
 export default function SayimPage() {
   const [selected, setSelected] = useState<CountItem | null>(null);
-  const [choices, setChoices] = useState<CountItem[]>([]);
+  const [choices, setChoices] = useState<ItemChoices>(NO_CHOICES);
   const [quantity, setQuantity] = useState('');
   const [looking, setLooking] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -93,7 +102,7 @@ export default function SayimPage() {
   const [today, setToday] = useState<{ day: string; entries: StockCountEntry[] }>({ day: '', entries: [] });
   const lookingRef = useRef(false);
 
-  const sheetOpen = selected !== null || choices.length > 0;
+  const sheetOpen = selected !== null || choices.items.length > 0;
 
   useEffect(() => {
     let cancelled = false;
@@ -111,7 +120,7 @@ export default function SayimPage() {
   }, []);
 
   const openItem = useCallback((item: CountItem) => {
-    setChoices([]);
+    setChoices(NO_CHOICES);
     setQuantity('');
     setSelected(item);
     if (item.todayCount) vibrateIfAllowed(WARNING_VIBRATION);
@@ -119,18 +128,21 @@ export default function SayimPage() {
 
   const closeSheet = useCallback(() => {
     setSelected(null);
-    setChoices([]);
+    setChoices(NO_CHOICES);
     setQuantity('');
   }, []);
 
+  /** Kameradan gelen kod yalnızca birebir aranır; elle yazılan metin ürün adında da aranır. */
   const lookup = useCallback(
-    async (rawCode: string) => {
+    async (rawCode: string, typed: boolean) => {
       const code = rawCode.trim();
       if (!code || lookingRef.current) return;
       lookingRef.current = true;
       setLooking(true);
       try {
-        const res = await countActions.findCountItems(code);
+        const res = typed
+          ? await countActions.searchCountItems(code)
+          : { ...(await countActions.findCountItems(code)), byName: false, hasMore: false };
         if (!res.success) {
           toast.error(actionErrorText(res.error, 'Ürün aranamadı'));
           return;
@@ -140,10 +152,11 @@ export default function SayimPage() {
           toast.error('Ürün bulunamadı', { description: code });
           return;
         }
-        setManualCode('');
+        // İsimle aramada yazılan kalır: aynı ürünün diğer bedenleri için yeniden yazmak gerekmesin
+        if (!res.byName) setManualCode('');
         toast.dismiss(); // önceki ürünün bildirimi telefonda alttaki düğmeleri kapatmasın
         if (res.items.length === 1) openItem(res.items[0]);
-        else setChoices(res.items);
+        else setChoices({ items: res.items, byName: res.byName, hasMore: res.hasMore });
       } catch {
         toast.error('Bağlantı hatası, tekrar deneyin');
       } finally {
@@ -153,6 +166,8 @@ export default function SayimPage() {
     },
     [openItem]
   );
+
+  const lookupScanned = useCallback((code: string) => void lookup(code, false), [lookup]);
 
   const pressDigit = useCallback((digit: string) => {
     setQuantity((current) => {
@@ -247,20 +262,22 @@ export default function SayimPage() {
         </Link>
       </div>
 
-      <BarcodeScanner className="h-[45dvh] min-h-[220px]" paused={sheetOpen || looking} onDetected={lookup} />
+      <BarcodeScanner className="h-[45dvh] min-h-[220px]" paused={sheetOpen || looking} onDetected={lookupScanned} />
 
       <form
         className="flex gap-2"
         onSubmit={(event) => {
           event.preventDefault();
-          void lookup(manualCode);
+          // Telefon klavyesi kapansın, açılan ürün listesinin üstünü örtmesin
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+          void lookup(manualCode, true);
         }}
       >
         <Input
           value={manualCode}
           onChange={(event) => setManualCode(event.target.value)}
-          placeholder="Barkod / stok kodu yazın"
-          aria-label="Barkod veya stok kodu"
+          placeholder="Barkod, kod veya ürün adı"
+          aria-label="Barkod, stok kodu veya ürün adı"
           autoComplete="off"
           autoCapitalize="off"
           enterKeyHint="search"
@@ -296,7 +313,7 @@ export default function SayimPage() {
             ))}
           </ul>
         ) : (
-          <p className="mt-1 text-xs text-zinc-500">Barkodu okutun, adedi girin ve Kaydet&apos;e basın.</p>
+          <p className="mt-1 text-xs text-zinc-500">Barkodu okutun ya da ürün adını yazıp Bul&apos;a basın, adedi girip kaydedin.</p>
         )}
       </div>
 
@@ -313,7 +330,7 @@ export default function SayimPage() {
                 <AlreadyCountedAlert count={selected.todayCount} />
                 <ItemSummary item={selected} />
                 <p className="text-sm text-zinc-400">
-                  Aynı ürün aynı gün ikinci kez sayılamaz. Adet yanlışsa önce bugünkü kaydı silin, sonra barkodu yeniden okutun.
+                  Aynı ürün aynı gün ikinci kez sayılamaz. Adet yanlışsa bugünkü kaydı açıp Güncelle tuşuyla düzeltebilirsiniz.
                 </p>
                 <div className="grid grid-cols-2 gap-2">
                   <Link href={`/sayim/gecmis/${selected.todayCount.day}`} className="block">
@@ -371,9 +388,15 @@ export default function SayimPage() {
               </div>
             ) : (
               <div className="space-y-3">
-                <div className="text-sm font-medium text-white">Bu kod birden fazla üründe kayıtlı. Hangisini sayıyorsunuz?</div>
+                <div className="text-sm font-medium text-white">
+                  {choices.byName
+                    ? choices.hasMore
+                      ? `İlk ${choices.items.length} ürün gösteriliyor. Aradığınız yoksa adı daha ayrıntılı yazın.`
+                      : `${choices.items.length} ürün bulundu. Hangisini sayıyorsunuz?`
+                    : 'Bu kod birden fazla üründe kayıtlı. Hangisini sayıyorsunuz?'}
+                </div>
                 <div className="space-y-2">
-                  {choices.map((item) => (
+                  {choices.items.map((item) => (
                     <button
                       key={item.id}
                       type="button"
