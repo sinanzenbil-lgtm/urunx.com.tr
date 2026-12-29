@@ -13,6 +13,8 @@ export default function DbSyncProvider({ children }: { children: React.ReactNode
     useEffect(() => {
         // Auth pages don't need stock data; avoid unnecessary DB calls.
         if (pathname === '/login' || pathname === '/register') return;
+        // Sayım ve geçmiş ekranlarının kendi sorguları var. Tüm kataloğu ayrıca yükleme.
+        if (pathname === '/sayim' || pathname.startsWith('/sayim/')) return;
 
         let cancelled = false;
 
@@ -26,6 +28,7 @@ export default function DbSyncProvider({ children }: { children: React.ReactNode
             // pooler saturation). Retry a few times before showing an error.
             const MAX_ATTEMPTS = 3;
             for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                if (cancelled) return;
                 try {
                     const dbItems = await getItemsLight();
                     if (cancelled) return;

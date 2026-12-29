@@ -2,17 +2,11 @@
 
 import Link from 'next/link';
 import { CalendarDays, ChevronRight } from 'lucide-react';
-import { getStockCountDays } from '@/lib/stock-counts';
 import { formatCountDay, formatCountNumber } from '@/lib/stock-count-format';
 import { HistoryRows, useHistoryList } from './history-list';
 
-async function loadDays() {
-  const { success, days, error } = await getStockCountDays();
-  return { success, entries: days, error };
-}
-
 export default function GecmisSayimlarPage() {
-  const { entries, query, search, status } = useHistoryList(loadDays, true, 'Tarih veya gün ara');
+  const { entries, query, search, status } = useHistoryList('gunler');
   const needle = query.trim().toLocaleLowerCase('tr-TR');
   const days = entries.filter(({ day }) => {
     const date = day.split('-').reverse().join('.');

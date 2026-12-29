@@ -4,6 +4,14 @@ import { useEffect, useState } from 'react';
 import { Loader2, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import type { StockCountDay, StockCountReportEntry, StockSyncRecord } from '@/types';
+
+interface HistoryViews {
+  gunler: StockCountDay;
+  gun: StockCountReportEntry;
+  urunler: StockCountReportEntry;
+  esitlemeler: StockSyncRecord;
+}
 
 export function actionError(error?: string) {
   return error === 'unauthorized' ? 'Oturum süreniz dolmuş. Lütfen yeniden giriş yapın.' : error || 'İşlem tamamlanamadı.';
@@ -24,11 +32,10 @@ export function HistoryRows({ children, empty }: { children: React.ReactNode[]; 
   );
 }
 
-export function useHistoryList<T>(
-  load: (query: string, offset: number) => Promise<Rows<T>>,
-  localSearch = false,
-  placeholder = 'Ürün adı, barkod veya stok kodu ara'
-) {
+export function useHistoryList<V extends keyof HistoryViews>(view: V, day?: string) {
+  type T = HistoryViews[V];
+  const localSearch = view === 'gunler' || view === 'gun';
+  const placeholder = view === 'gunler' ? 'Tarih veya gün ara' : 'Ürün adı, barkod veya stok kodu ara';
   const [query, setQuery] = useState('');
   const [request, setRequest] = useState({ term: '', offsets: [0] });
   const [result, setResult] = useState<(Rows<T> & { request: typeof request }) | null>(null);
@@ -38,20 +45,26 @@ export function useHistoryList<T>(
   const entries = page?.entries ?? [];
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     const timer = setTimeout(async () => {
+      const params = new URLSearchParams({ view });
+      if (day) params.set('day', day);
+      if (term) params.set('q', term);
+      if (offset) params.set('offset', String(offset));
       try {
-        const rows = await load(term, offset);
-        if (!cancelled) setResult({ ...rows, request });
+        const response = await fetch('/api/sayim/gecmis?' + params, { signal, cache: 'no-store' });
+        const rows: Rows<T> = await response.json();
+        if (!signal.aborted) setResult({ ...rows, request });
       } catch {
-        if (!cancelled) setResult({ success: false, entries: [], error: 'Bağlantı hatası, liste yüklenemedi.', request });
+        if (!signal.aborted) setResult({ success: false, entries: [], error: 'Bağlantı hatası, liste yüklenemedi.', request });
       }
     }, term ? 250 : 0);
     return () => {
       clearTimeout(timer);
-      cancelled = true;
+      controller.abort();
     };
-  }, [load, request, term, offset]);
+  }, [view, day, request, term, offset]);
 
   const reload = () => setRequest({ ...request });
   const refreshAfterRemoval = () => {

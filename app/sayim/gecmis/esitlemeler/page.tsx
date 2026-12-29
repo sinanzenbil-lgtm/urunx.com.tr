@@ -2,14 +2,13 @@
 
 import { useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import { getStockSyncHistory } from '@/lib/stock-counts';
 import type { StockSyncRecord } from '@/types';
 import { HistoryRows, useHistoryList } from '../history-list';
 import { SyncSummary } from '../sync-summary';
 import { UndoDialog } from './undo-dialog';
 
 export default function StokEsitlemeGecmisiPage() {
-  const { entries, search, query, status, pagination, reload, refreshAfterRemoval } = useHistoryList(getStockSyncHistory);
+  const { entries, search, query, status, pagination, reload, refreshAfterRemoval } = useHistoryList('esitlemeler');
   const [selected, setSelected] = useState<StockSyncRecord | null>(null);
   return (
     <>

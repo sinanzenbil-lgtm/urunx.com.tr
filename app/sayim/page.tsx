@@ -9,14 +9,14 @@
  * Son bir ayda sayılan üründe yeni bir sayım açılabilir veya son sayıma onayla eklenebilir.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import Link from 'next/link';
-import { AlertTriangle, Check, Delete, History, Loader2, Package, Search, X } from 'lucide-react';
+import { AlertTriangle, Check, Delete, History, Loader2, X } from 'lucide-react';
 import { toast } from 'sonner';
-import BarcodeScanner, { vibrateIfAllowed } from '@/components/barcode-scanner';
+import { vibrateIfAllowed } from '@/components/barcode-scanner';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { CountSearch, ItemSummary } from './count-search';
 import { cn } from '@/lib/utils';
 import * as countActions from '@/lib/stock-counts';
 import { formatCountDay, formatCountNumber, formatCountTime } from '@/lib/stock-count-format';
@@ -25,41 +25,11 @@ import type { CountItem, RecentCount, StockCountEntry } from '@/types';
 const MAX_DIGITS = 6;
 type CountStep = 'choose' | 'new' | 'add' | 'confirm';
 const WARNING_VIBRATION = [150, 80, 150];
-/** Birden fazla ürün bulununca gösterilen seçim listesi */
-interface ItemChoices {
-  items: CountItem[];
-  byName: boolean;
-  hasMore: boolean;
-}
-
-const NO_CHOICES: ItemChoices = { items: [], byName: false, hasMore: false };
 const DIGIT_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
 function actionErrorText(error: string | undefined, fallback: string): string {
   if (error === 'unauthorized') return 'Oturum süreniz dolmuş. Lütfen yeniden giriş yapın.';
   return error ? `${fallback}: ${error}` : fallback;
-}
-
-function ItemSummary({ item }: { item: CountItem }) {
-  const details = [item.brand, item.stockCode].filter(Boolean).join(' · ');
-  return (
-    <div className="flex items-start gap-3">
-      <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900">
-        {item.image ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img src={item.image} alt="" className="h-full w-full object-cover" />
-        ) : (
-          <Package className="h-6 w-6 text-zinc-600" />
-        )}
-      </div>
-      <div className="min-w-0 flex-1">
-        {/* Ad kısaltılmaz: beden/numara çoğunlukla adın sonunda yazar */}
-        <div className="break-words text-base font-semibold leading-snug text-white">{item.name}</div>
-        {details ? <div className="mt-0.5 truncate text-sm text-zinc-400">{details}</div> : null}
-        {item.barcode ? <div className="truncate font-mono text-xs text-zinc-500">{item.barcode}</div> : null}
-      </div>
-    </div>
-  );
 }
 
 function RecentCountAlert({ count }: { count: RecentCount }) {
@@ -132,16 +102,12 @@ function KeypadButton({ className, ...props }: React.ButtonHTMLAttributes<HTMLBu
 export default function SayimPage() {
   const [selected, setSelected] = useState<CountItem | null>(null);
   const [step, setStep] = useState<CountStep>('new');
-  const [choices, setChoices] = useState<ItemChoices>(NO_CHOICES);
   const [quantity, setQuantity] = useState('');
-  const [looking, setLooking] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
-  const [manualCode, setManualCode] = useState('');
   const [today, setToday] = useState<{ day: string; entries: StockCountEntry[] }>({ day: '', entries: [] });
-  const lookingRef = useRef(false);
 
-  const sheetOpen = selected !== null || choices.items.length > 0;
+  const sheetOpen = selected !== null;
   const recent = selected?.recentCount;
   const fullScreen = step === 'choose' || step === 'confirm';
   const adding = step === 'add' || step === 'confirm';
@@ -164,7 +130,6 @@ export default function SayimPage() {
   }, []);
 
   const openItem = useCallback((item: CountItem) => {
-    setChoices(NO_CHOICES);
     setQuantity('');
     setSelected(item);
     setSaveError('');
@@ -174,7 +139,6 @@ export default function SayimPage() {
 
   const closeSheet = useCallback(() => {
     setSelected(null);
-    setChoices(NO_CHOICES);
     setQuantity('');
     setStep('new');
     setSaveError('');
@@ -184,43 +148,6 @@ export default function SayimPage() {
     setSaveError('');
     setStep(mode);
   };
-
-  /** Kameradan gelen kod yalnızca birebir aranır; elle yazılan metin ürün adında da aranır. */
-  const lookup = useCallback(
-    async (rawCode: string, typed: boolean) => {
-      const code = rawCode.trim();
-      if (!code || lookingRef.current || sheetOpen) return;
-      lookingRef.current = true;
-      setLooking(true);
-      try {
-        const res = typed
-          ? await countActions.searchCountItems(code)
-          : { ...(await countActions.findCountItems(code)), byName: false, hasMore: false };
-        if (!res.success) {
-          toast.error(actionErrorText(res.error, 'Ürün aranamadı'));
-          return;
-        }
-        if (res.items.length === 0) {
-          vibrateIfAllowed([70, 60, 70]);
-          toast.error('Ürün bulunamadı', { description: code });
-          return;
-        }
-        // İsimle aramada yazılan kalır: aynı ürünün diğer bedenleri için yeniden yazmak gerekmesin
-        if (!res.byName) setManualCode('');
-        toast.dismiss(); // önceki ürünün bildirimi telefonda alttaki düğmeleri kapatmasın
-        if (res.items.length === 1) openItem(res.items[0]);
-        else setChoices({ items: res.items, byName: res.byName, hasMore: res.hasMore });
-      } catch {
-        toast.error('Bağlantı hatası, tekrar deneyin');
-      } finally {
-        lookingRef.current = false;
-        setLooking(false);
-      }
-    },
-    [openItem, sheetOpen]
-  );
-
-  const lookupScanned = useCallback((code: string) => void lookup(code, false), [lookup]);
 
   const pressDigit = useCallback((digit: string) => {
     setSaveError('');
@@ -325,32 +252,7 @@ export default function SayimPage() {
         </Link>
       </div>
 
-      <BarcodeScanner className="h-[45dvh] min-h-[220px]" paused={sheetOpen || looking} onDetected={lookupScanned} />
-
-      <form
-        className="flex gap-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          // Telefon klavyesi kapansın, açılan ürün listesinin üstünü örtmesin
-          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-          void lookup(manualCode, true);
-        }}
-      >
-        <Input
-          value={manualCode}
-          onChange={(event) => setManualCode(event.target.value)}
-          placeholder="Barkod, kod veya ürün adı"
-          aria-label="Barkod, stok kodu veya ürün adı"
-          autoComplete="off"
-          autoCapitalize="off"
-          enterKeyHint="search"
-          className="h-12 text-base"
-        />
-        <Button type="submit" disabled={looking || !manualCode.trim()} className="h-12 gap-2 px-4">
-          {looking ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
-          Bul
-        </Button>
-      </form>
+      <CountSearch paused={sheetOpen} onSelect={openItem} />
 
       <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
         <div className="flex items-center justify-between gap-3">
@@ -386,7 +288,7 @@ export default function SayimPage() {
             ))}
           </ul>
         ) : (
-          <p className="mt-1 text-xs text-zinc-500">Barkodu okutun ya da ürün adını yazıp Bul&apos;a basın, adedi girip kaydedin.</p>
+          <p className="mt-1 text-xs text-zinc-500">Barkodu okutun veya arama listesinden ürünü seçin. Adedi girip kaydedin.</p>
         )}
       </div>
 
@@ -394,7 +296,7 @@ export default function SayimPage() {
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-[100] bg-black/55" />
           <Dialog.Content
-            key={selected ? step : 'items'}
+            key={step}
             role={fullScreen ? 'alertdialog' : 'dialog'}
             {...(fullScreen ? {} : { 'aria-describedby': undefined })}
             onPointerDownOutside={(event) => event.preventDefault()}
@@ -448,7 +350,7 @@ export default function SayimPage() {
                   <Button type="button" variant="ghost" className="h-12 text-base" disabled={saving} onClick={closeSheet}>Vazgeç</Button>
                 </div>
               </div>
-            ) : selected ? (
+            ) : selected && (
               <div className="space-y-3">
                 <Dialog.Title className="sr-only">{adding ? 'Eklenecek adedi girin' : 'Sayılan adedi girin'}</Dialog.Title>
                 {recent && adding ? (
@@ -509,38 +411,6 @@ export default function SayimPage() {
                     {adding ? 'Devam et' : 'Kaydet'}
                   </Button>
                 </div>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <Dialog.Title className="text-sm font-medium text-white">
-                  {choices.byName
-                    ? choices.hasMore
-                      ? `İlk ${choices.items.length} ürün gösteriliyor. Aradığınız yoksa adı daha ayrıntılı yazın.`
-                      : `${choices.items.length} ürün bulundu. Hangisini sayıyorsunuz?`
-                    : 'Bu kod birden fazla üründe kayıtlı. Hangisini sayıyorsunuz?'}
-                </Dialog.Title>
-                <div className="space-y-2">
-                  {choices.items.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => openItem(item)}
-                      className="block w-full rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-left transition-colors hover:border-zinc-600 active:bg-zinc-800"
-                    >
-                      <ItemSummary item={item} />
-                      {item.recentCount ? (
-                        <span className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-2 py-1 text-xs font-semibold text-white">
-                          <AlertTriangle className="h-3.5 w-3.5" />
-                          Son sayım · {formatCountDay(item.recentCount.day, false)}
-                        </span>
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-                <Button type="button" variant="outline" onClick={closeSheet} className="h-12 w-full gap-2 border-zinc-700">
-                  <X className="h-4 w-4" />
-                  Vazgeç
-                </Button>
               </div>
             )}
           </Dialog.Content>

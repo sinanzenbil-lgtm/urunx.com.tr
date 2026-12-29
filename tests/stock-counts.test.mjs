@@ -370,3 +370,63 @@ test('Eşitlenen sayıma aynı gün eklenirse sadece eklenen fark stoğa yansır
   assert.equal(await stock('recombine'), 37);
   assert.equal((await recent('recombine')).quantity, 48);
 });
+
+test('Geçmiş sekmelerinin eşzamanlı istekleri kendi listelerini ve arama sonuçlarını döndürür', async () => {
+  const { GET } = jiti('../app/api/sayim/gecmis/route.ts');
+  const request = (params) => GET(new Request('http://localhost/api/sayim/gecmis?' + new URLSearchParams(params)));
+  await fixture('history-tab');
+  const record = await syncItem('history-tab', 80);
+  const responses = await Promise.all([
+    request({ view: 'urunler', q: 'history-tab' }),
+    request({ view: 'gunler' }),
+    request({ view: 'esitlemeler', q: 'history-tab' }),
+    request({ view: 'gun', day: record.day }),
+    request({ view: 'urunler', q: 'history-tab', offset: 1 }),
+  ]);
+  const [products, days, syncs, report, next] = await Promise.all(responses.map(async (res) => {
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('cache-control'), /no-store/);
+    return (await res.json()).entries;
+  }));
+  assert.deepEqual(products.map((r) => r.id), [record.entryId]);
+  assert.ok(days.some((r) => r.day === record.day && r.entryCount > 0));
+  assert.deepEqual(syncs.map((r) => r.id), [record.id]);
+  assert.ok(report.some((r) => r.id === record.entryId));
+  assert.deepEqual(next, []);
+  assert.equal((await request({ view: 'gun' })).status, 400);
+  assert.equal((await request({ view: 'urunler', offset: -1 })).status, 400);
+});
+
+test('Sayım araması açıklama, marka ve stok kodunu birlikte tarar, kamera sadece tam kodu bulur', async () => {
+  await db`INSERT INTO items(id, name, description, brand, stock_code, barcode, quantity, sell_price)
+           VALUES ('searchItem', 'Koşu ayakkabısı', 'Yağmurluk kumaş, açık yeşil', 'Işık', 'ABC-142', '0123456789123', 123, 456)`;
+  const { GET } = jiti('../app/api/sayim/ara/route.ts');
+  const response = await GET(new Request('http://localhost/api/sayim/ara?' + new URLSearchParams({ q: 'yesil abc-14 isik' })));
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('cache-control'), /no-store/);
+  const { items } = await response.json();
+  assert.deepEqual(items.map((item) => item.id), ['searchItem']);
+  assert.equal(items[0].description, 'Yağmurluk kumaş, açık yeşil');
+  assert.ok(!('quantity' in items[0]) && !('sellPrice' in items[0]) && !('buyPrice' in items[0]));
+  assert.equal((await counts.searchCountItems('yagmurluk')).items[0].id, 'searchItem');
+  assert.equal((await counts.findCountItems('ABC-14')).items.length, 0);
+  assert.equal((await counts.findCountItems('yagmurluk')).items.length, 0);
+  assert.equal((await counts.findCountItems('123456789123')).items[0].id, 'searchItem');
+  assert.equal((await counts.searchCountItems('abc-142')).exactCount, 1);
+});
+
+test('Ortak stok kodunda tüm seçenekler listelenir, kısmi eşleşmeler tam kodun arkasında kalır', async () => {
+  await db`INSERT INTO items(id, name, description, stock_code, barcode)
+           SELECT 'variant-' || n, 'Tişört', 'Beden ' || n, 'T-889', 'b-' || n FROM generate_series(1, 44) n`;
+  await db`INSERT INTO items(id, name, stock_code) VALUES ('other-code', 'Atlet', 'T-8890')`;
+  const first = await counts.searchCountItems('t-889');
+  assert.ok(first.success, first.error);
+  assert.ok(first.hasMore);
+  assert.equal(first.exactCount, first.items.length);
+  const next = await counts.searchCountItems('t-889', first.items.length);
+  const all = [...first.items, ...next.items];
+  assert.equal(new Set(all.map((item) => item.id)).size, 45);
+  assert.equal(all.at(-1).id, 'other-code');
+  assert.equal((await counts.findCountItems('T-889', first.items.length)).items.length, 4);
+  assert.deepEqual((await counts.searchCountItems('T-889 beden 39')).items.map((item) => item.id), ['variant-39']);
+});

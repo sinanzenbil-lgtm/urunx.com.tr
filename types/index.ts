@@ -240,6 +240,7 @@ export interface RecentCount {
  * sayan kişi sistemdeki adedi görmeden sayar (kör sayım).
  */
 export interface CountItem {
+    description: string;
     id: string;
     name: string;
     barcode: string;
@@ -247,6 +248,14 @@ export interface CountItem {
     brand: string;
     image: string;
     recentCount: RecentCount | null;
+}
+
+export interface CountSearchResult {
+    success: boolean;
+    items: CountItem[];
+    exactCount: number;
+    hasMore: boolean;
+    error?: string;
 }
 
 export interface CountAddition {

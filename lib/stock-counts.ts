@@ -6,7 +6,7 @@ import { getSql, sql } from './db';
 import { requireSession } from './session';
 import { STOCK_RECONCILIATION_SCHEMA } from './stock-reconciliation-schema';
 import type {
-    CountItem, RecentCount, StockCountDay, StockCountEntry, StockCountReportEntry,
+    CountItem, CountSearchResult, RecentCount, StockCountDay, StockCountEntry, StockCountReportEntry,
     StockSyncPreview, StockSyncRecord, UndoSyncPreview,
 } from '@/types';
 
@@ -159,6 +159,7 @@ function mapCountItem(row: Row): CountItem {
         barcode: String(row.barcode || '').trim(),
         stockCode: String(row.stock_code || '').trim(),
         brand: String(row.brand || ''),
+        description: String(row.description || '').trim(),
         image: String(row.image || ''),
         recentCount: mapRecentCount(row),
     };
@@ -188,76 +189,61 @@ function barcodeCandidates(code: string): string[] {
     return [...candidates];
 }
 
-/**
- * Barkod ya da stok koduna göre ürün bulur. Stok adedi ve fiyat bilerek SEÇİLMEZ:
- * sayım ekranına hiç gönderilmez. Aynı barkod birden fazla üründe varsa hepsi döner.
- */
-export async function findCountItems(rawCode: string): Promise<{ success: boolean; items: CountItem[]; error?: string }> {
+/** Kamera yalnız tam kodları arar. Elle aramada tam eşleşmeler önce gelir.
+ * Stok ve fiyatlar arama sonuçlarına dahil edilmez. */
+async function queryCountItems(raw: string, exactOnly: boolean, offset: number): Promise<CountSearchResult> {
+    const empty = { items: [], exactCount: 0, hasMore: false };
     try {
         await requireSession();
-        const code = String(rawCode ?? '').trim();
-        if (!code || code.length > MAX_CODE_LENGTH) return { success: true, items: [] };
+        const code = String(raw ?? '').trim();
+        if (!code || code.length > MAX_CODE_LENGTH) return { success: true, ...empty };
         await ensureStockCountsSchema();
-        const candidates = barcodeCandidates(code);
-        const rows = (await sql`
-            SELECT i.id, i.name, i.barcode, i.stock_code, i.brand, i.image, tc.*
-            FROM items i
-            LEFT JOIN LATERAL (${latestCount()}) tc ON TRUE
-            WHERE btrim(i.barcode) = ANY(${candidates})
-               OR lower(btrim(i.stock_code)) = lower(${code})
-            ORDER BY (btrim(i.barcode) = ${code}) DESC, i.name
-            LIMIT 8
-        `) as Row[];
-        return { success: true, items: rows.map(mapCountItem) };
-    } catch (error) {
-        console.error('Error finding count item:', error);
-        return { success: false, items: [], error: safeActionError(error) };
-    }
-}
-
-/**
- * Elle yazılan arama: önce barkod/stok kodu birebir denenir, bulunmazsa ürün adında aranır.
- * Yazılan kelimelerin hepsi ad, marka, stok kodu ya da barkodda geçmelidir; sıra önemsizdir.
- * Kamerayla okutulan kodlar buraya gelmez (yarım okunan barkod başka ürünü açmasın).
- */
-export async function searchCountItems(
-    rawQuery: string
-): Promise<{ success: boolean; items: CountItem[]; byName: boolean; hasMore: boolean; error?: string }> {
-    const exact = await findCountItems(rawQuery);
-    if (!exact.success || exact.items.length > 0) return { ...exact, byName: false, hasMore: false };
-    try {
-        await requireSession();
-        const query = foldText(String(rawQuery ?? '').trim().slice(0, MAX_CODE_LENGTH));
-        const words = query.split(/\s+/).filter(Boolean);
-        if (query.length < 2) return { success: true, items: [], byName: true, hasMore: false };
-        const rows = (await sql`
-            SELECT i.id, i.name, i.barcode, i.stock_code, i.brand,
+        const words = foldText(code).split(/\s+/).filter(Boolean);
+        const db = getSql();
+        const partial = exactOnly ? db`FALSE` : db`
+            NOT EXISTS (
+                SELECT 1 FROM unnest(${words}::text[]) AS w(word)
+                WHERE strpos(lower(translate(
+                    concat_ws(' ', p.name, p.description, p.brand, p.stock_code, p.barcode),
+                    ${FOLD_FROM}::text, ${FOLD_TO}::text
+                )), w.word) = 0
+            )
+        `;
+        const rows = await db`
+            SELECT i.id, i.name, i.description, i.barcode, i.stock_code, i.brand, i.exact_match,
                    CASE WHEN length(i.image) <= 60000 THEN i.image ELSE '' END AS image, tc.*
             FROM (
-                SELECT p.id, p.name, p.barcode, p.stock_code, p.brand, p.image
+                SELECT p.id, p.name, p.description, p.barcode, p.stock_code, p.brand, p.image, m.exact_match
                 FROM items p
                 CROSS JOIN LATERAL (
-                    SELECT lower(translate(
-                        concat_ws(' ', p.name, p.brand, p.stock_code, p.barcode), ${FOLD_FROM}::text, ${FOLD_TO}::text
-                    )) AS haystack
-                ) h
-                WHERE NOT EXISTS (SELECT 1 FROM unnest(${words}::text[]) AS w(word) WHERE strpos(h.haystack, w.word) = 0)
-                ORDER BY p.name, p.id
-                LIMIT ${MAX_SEARCH_RESULTS + 1}
+                    SELECT (btrim(p.barcode) = ANY(${barcodeCandidates(code)}::text[])
+                         OR lower(btrim(p.stock_code)) = lower(${code})) IS TRUE AS exact_match
+                ) m
+                WHERE m.exact_match OR (${partial})
+                ORDER BY m.exact_match DESC, p.name, p.id
+                LIMIT ${MAX_SEARCH_RESULTS + 1} OFFSET ${pageOffset(offset)}
             ) i
             LEFT JOIN LATERAL (${latestCount()}) tc ON TRUE
-            ORDER BY i.name, i.id
-        `) as Row[];
+            ORDER BY i.exact_match DESC, i.name, i.id
+        `;
+        const page = rows.slice(0, MAX_SEARCH_RESULTS);
         return {
             success: true,
-            items: rows.slice(0, MAX_SEARCH_RESULTS).map(mapCountItem),
-            byName: true,
+            items: page.map(mapCountItem),
+            exactCount: page.filter((row) => row.exact_match).length,
             hasMore: rows.length > MAX_SEARCH_RESULTS,
         };
     } catch (error) {
-        console.error('Error searching count items:', error);
-        return { success: false, items: [], byName: true, hasMore: false, error: safeActionError(error) };
+        return { success: false, ...empty, error: safeActionError(error) };
     }
+}
+
+export async function findCountItems(rawCode: string, offset = 0) {
+    return queryCountItems(rawCode, true, offset);
+}
+
+export async function searchCountItems(rawQuery: string, offset = 0) {
+    return queryCountItems(rawQuery, false, offset);
 }
 
 /**

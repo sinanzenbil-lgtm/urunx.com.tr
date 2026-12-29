@@ -1,8 +1,7 @@
 'use client';
 
-import { useCallback, useState } from 'react';
+import { useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import { getProductCounts, getStockCountReport } from '@/lib/stock-counts';
 import { formatCountDay, formatCountNumber, formatCountTime } from '@/lib/stock-count-format';
 import type { StockCountReportEntry } from '@/types';
 import { CountDialog, type CountAction } from './count-dialog';
@@ -160,11 +159,7 @@ function CountRow({ entry, open }: { entry: StockCountReportEntry; open: (action
 }
 
 export function CountReport({ day }: { day?: string }) {
-  const load = useCallback(
-    (query: string, offset: number) => day ? getStockCountReport(day) : getProductCounts(query, offset),
-    [day]
-  );
-  const { entries, search, query, status, pagination, reload, updateRows } = useHistoryList<StockCountReportEntry>(load, Boolean(day));
+  const { entries, search, query, status, pagination, reload, updateRows } = useHistoryList(day ? 'gun' : 'urunler', day);
   const [dialog, setDialog] = useState<{ entry: StockCountReportEntry; action: CountAction } | null>(null);
   const needle = query.trim().toLocaleLowerCase('tr-TR');
   const visible = day && needle
