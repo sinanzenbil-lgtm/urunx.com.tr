@@ -176,9 +176,9 @@ const TABLES = [
     name: 'members',
     file: 'veri/uyeler.json',
     sql:
-      'INSERT INTO members (id, username, password_hash, first_name, last_name, company_name, menu_routes, sales_perakende, sales_toptan, created_at)' +
+      'INSERT INTO members (id, username, password_hash, first_name, last_name, company_name, menu_routes, sales_perakende, sales_toptan, created_at, admin_role)' +
       // menu_routes jsonb: metin olarak gonderilip cast edilmezse JSON dizisi degil JSON metni olarak kaydolur
-      ' VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8, $9, $10)',
+      ' VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8, $9, $10, $11)',
     values: (r) => [
       r.id,
       r.username,
@@ -190,6 +190,7 @@ const TABLES = [
       r.sales_perakende !== false,
       r.sales_toptan !== false,
       orDefault(r.created_at, new Date()),
+      orDefault(r.admin_role, 'member'),
     ],
   },
   // Teklifler cari ve urunlere baglidir; bu yuzden onlardan sonra yazilir.
@@ -458,7 +459,16 @@ async function main() {
       await tx.unsafe('DELETE FROM customers');
       await tx.unsafe('DELETE FROM company_settings');
       const members = data.find((entry) => entry.table.name === 'members');
-      if (members && members.rows.length) await tx.unsafe('DELETE FROM members');
+      if (members && members.rows.length) {
+        await tx.unsafe("ALTER TABLE members ADD COLUMN IF NOT EXISTS admin_role TEXT NOT NULL DEFAULT 'member'");
+        // Eski yedekte rol yoksa yalnızca aynı kimliğin mevcut yetkisini koru.
+        const existing = await tx.unsafe('SELECT id, admin_role FROM members');
+        const roles = new Map(existing.map((m) => [m.id, m.admin_role]));
+        for (const row of members.rows) {
+          if (row.admin_role == null) row.admin_role = roles.get(row.id) || 'member';
+        }
+        await tx.unsafe('DELETE FROM members');
+      }
 
       for (const entry of data) {
         for (const row of entry.rows) {

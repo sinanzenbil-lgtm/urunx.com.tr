@@ -64,6 +64,10 @@ export function useHistoryList<V extends keyof HistoryViews>(view: V, day?: stri
       if (offset) params.set('offset', String(offset));
       try {
         const response = await fetch('/api/sayim/gecmis?' + params, { signal, cache: 'no-store' });
+        if (!signal.aborted && view === 'farklar' && (response.status === 401 || response.status === 403)) {
+          window.location.replace('/sayim/gecmis');
+          return;
+        }
         const rows: Rows<T> = await response.json();
         if (!signal.aborted) setResult({ ...rows, request });
       } catch {

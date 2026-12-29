@@ -101,6 +101,7 @@ async function setup() {
                 last_name TEXT NOT NULL DEFAULT '',
                 company_name TEXT NOT NULL DEFAULT '',
                 menu_routes JSONB NOT NULL DEFAULT '[]'::jsonb,
+                admin_role TEXT NOT NULL DEFAULT 'member',
                 sales_perakende BOOLEAN NOT NULL DEFAULT true,
                 sales_toptan BOOLEAN NOT NULL DEFAULT true,
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP

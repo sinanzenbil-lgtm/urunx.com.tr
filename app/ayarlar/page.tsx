@@ -32,6 +32,9 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
 
   const [members, setMembers] = useState<MemberPublic[]>([]);
+  const [canManageAdmins, setCanManageAdmins] = useState(false);
+  const [canBackup, setCanBackup] = useState(false);
+  const [changingAdmin, setChangingAdmin] = useState(false);
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [newMemberOpen, setNewMemberOpen] = useState(false);
   const [nmFirst, setNmFirst] = useState('');
@@ -57,6 +60,8 @@ export default function SettingsPage() {
     setLoadingMembers(true);
     try {
       const res = await dbActions.listMembers();
+      setCanManageAdmins(res.canManageAdmins === true);
+      setCanBackup(res.canBackup === true);
       if (res.success) setMembers(res.members);
       else toast.error('Üye listesi yüklenemedi');
     } finally {
@@ -246,12 +251,32 @@ export default function SettingsPage() {
     }
   };
 
+  const changeAdmin = async (member: MemberPublic) => {
+    if (!canManageAdmins || changingAdmin || member.adminRole === 'owner') return;
+    const grant = member.adminRole === 'member';
+    const question = grant
+      ? `${member.username} hesabına admin yetkisi verilsin mi? Yalnızca ana admin başka admin atayabilir.`
+      : `${member.username} hesabının admin yetkisi kaldırılsın mı?`;
+    if (!window.confirm(question)) return;
+    setChangingAdmin(true);
+    try {
+      const result = await dbActions.setMemberAdmin(member.id, grant);
+      if (result.success) toast.success(grant ? 'Admin yetkisi verildi' : 'Admin yetkisi kaldırıldı');
+      else toast.error('Yetki değiştirilemedi. Üye bilgilerini kontrol edin.');
+      await loadMembers();
+    } catch {
+      toast.error('İşlem doğrulanamadı. Üye listesini yenileyin.');
+    } finally {
+      setChangingAdmin(false);
+    }
+  };
+
   const removeMember = async (m: MemberPublic) => {
     if (!window.confirm(`${m.username} kullanıcısını silmek istediğinize emin misiniz?`)) return;
-    const res = await dbActions.deleteMember(m.id, user?.id);
+    const res = await dbActions.deleteMember(m.id);
     if (!res.success) {
       if (res.error === 'self') toast.error('Kendi hesabınızı silemezsiniz');
-      else if (res.error === 'last') toast.error('Son kullanıcı silinemez');
+      else if (res.error === 'protected') toast.error('Admin hesabı silinemez');
       else toast.error('Silinemedi');
       return;
     }
@@ -377,7 +402,7 @@ export default function SettingsPage() {
         </CardContent>
       </Card>
 
-      <BackupCard user={user} />
+      {canBackup && <BackupCard user={user} />}
 
       {canManageMembers ? (
         <Card>
@@ -409,6 +434,7 @@ export default function SettingsPage() {
                     <tr className="border-b border-zinc-800 bg-zinc-900/50 text-left text-zinc-400">
                       <th className="p-3 font-medium">Ad Soyad</th>
                       <th className="p-3 font-medium">Üye adı</th>
+                      <th className="p-3 font-medium">Yetki</th>
                       <th className="p-3 font-medium hidden lg:table-cell">Menüler</th>
                       <th className="p-3 font-medium">Satış</th>
                       <th className="p-3 font-medium w-24" />
@@ -421,6 +447,19 @@ export default function SettingsPage() {
                           {m.firstName} {m.lastName}
                         </td>
                         <td className="p-3 font-mono text-zinc-300">{m.username}</td>
+                        <td className="p-3">
+                          <div className="flex flex-col items-start gap-1">
+                            <span className={m.adminRole === 'member' ? 'text-zinc-400' : 'font-semibold text-sky-300'}>
+                              {m.adminRole === 'owner' ? 'Ana admin' : m.adminRole === 'admin' ? 'Admin' : 'Üye'}
+                            </span>
+                            {canManageAdmins && m.adminRole !== 'owner' && (
+                              <Button type="button" variant="outline" size="sm" className="min-h-9 text-xs"
+                                disabled={changingAdmin} onClick={() => void changeAdmin(m)}>
+                                {m.adminRole === 'admin' ? 'Yetkiyi kaldır' : 'Admin yap'}
+                              </Button>
+                            )}
+                          </div>
+                        </td>
                         <td className="p-3 text-zinc-500 hidden lg:table-cell max-w-md">
                           {MENU_ROUTE_OPTIONS.filter((o) => m.menuRoutes.includes(o.key))
                             .map((o) => o.label)
@@ -436,6 +475,7 @@ export default function SettingsPage() {
                             variant="ghost"
                             size="icon"
                             className="text-red-400 hover:text-red-300 hover:bg-red-950/40"
+                            disabled={m.adminRole !== 'member' || m.id === user?.id || changingAdmin}
                             onClick={() => void removeMember(m)}
                             title="Sil"
                           >
@@ -448,6 +488,10 @@ export default function SettingsPage() {
                 </table>
               </div>
             )}
+            <p className="text-xs text-zinc-500">
+              Sayım farklarını yalnızca Sayım menüsüne erişen adminler görür. Tutarlar için Raporlar yetkisi gerekir.
+              Tam yedeği Ayarlar menüsüne erişen adminler indirebilir. Yalnızca ana admin yetki verebilir veya kaldırabilir.
+            </p>
             <p className="text-xs text-zinc-500">
               Yeni üyeye atanacak menüler, üst menüde göreceği ekranları belirler. Satış ekranında yalnızca işaretlenen
               kanallar (Perakende / Toptan) kullanılabilir.

@@ -4,12 +4,12 @@
  * POST /api/backup  { options?, createdBy? }
  *   → ZIP paketi (akış halinde döner; büyük paketlerde bellek şişmez)
  *
- * Yalnızca geçerli oturum çerezi olan (giriş yapmış) kullanıcılar indirebilir.
+ * Tam yedekte sayım farkları ve hesap verileri bulunduğundan yalnızca Ayarlar yetkili adminler indirebilir.
  */
 import { backupEntries, backupFileName, createBackupContext } from '@/lib/backup';
 import { createZipStream } from '@/lib/zip-stream';
 import { DEFAULT_BACKUP_OPTIONS, type BackupOptions } from '@/types';
-import { getSession } from '@/lib/session';
+import { getMemberAccess } from '@/lib/member-access';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -59,7 +59,9 @@ function toReadableStream(generator: AsyncGenerator<Buffer>): ReadableStream<Uin
 }
 
 export async function POST(request: Request) {
-  if (!(await getSession())) return jsonError('unauthorized', 401);
+  const access = await getMemberAccess().catch(() => null);
+  if (!access) return jsonError('unauthorized', 401);
+  if (access.role === 'member' || !access.routes.includes('ayarlar')) return jsonError('forbidden', 403);
   // Gövde isteğe bağlı: boş POST da varsayılan seçeneklerle tam yedek üretir.
   let body: { options?: unknown; createdBy?: unknown } = {};
   try {

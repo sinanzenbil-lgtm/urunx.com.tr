@@ -569,7 +569,7 @@ test('Toplu onayda değişmiş stok, oynanmış değer veya geçmiş yazma hatas
 });
 
 test('Sayım farkı eşitleme anını ve alış fiyatını korur, geri alınan işlemi dışlar', async () => {
-  await db`INSERT INTO members(id,username,password_hash) VALUES ('test','rapor','test')`;
+  await db`INSERT INTO members(id,username,password_hash,admin_role) VALUES ('test','rapor','test','admin')`;
   const day='2024-07-12';
   await batchEntry(day,'fark-001',15);
   await batchEntry(day,'fark-002',6);
@@ -610,7 +610,7 @@ test('Sayım farkı eşitleme anını ve alış fiyatını korur, geri alınan i
 });
 
 test('Farklar tüm sayfaları toplar, Türkiye saatini ve rapor yetkisini kullanır',async()=>{
-  await db`INSERT INTO members(id,username,password_hash) VALUES ('test','rapor','test') ON CONFLICT (id) DO NOTHING`;
+  await db`INSERT INTO members(id,username,password_hash,admin_role) VALUES ('test','rapor','test','admin') ON CONFLICT (id) DO NOTHING`;
   await db`INSERT INTO stock_reconciliations (id,count_id,item_id,synced_at,synced_by,details)
     SELECT 'diff'||n,'diff'||n,'prod'||(n%2),'2025-10-30 21:05:00+00','Örnek Şube',
            jsonb_build_object('name','İĞNE özel','before',2,'after',3,'unitCost',3.25,'day','2025-10-01')
@@ -631,6 +631,52 @@ test('Farklar tüm sayfaları toplar, Türkiye saatini ve rapor yetkisini kullan
   assert.ok(limited.entries.every(r=>r.unitCost===null && r.amount===null));
   assert.ok((await counts.getStockSyncHistory('igne ozel')).entries.every(r=>!('unitCost' in r)));
   await db`UPDATE members SET menu_routes='["raporlar"]' WHERE id='test'`;
-  assert.equal((await read()).error,'unauthorized');
+  assert.equal((await read()).error,'forbidden');
   await db`UPDATE members SET menu_routes='[]' WHERE id='test'`;
+});
+
+test('Yalnız ana admin yetki verir. Rol kaldırılınca açık oturumda farklar kapanır', async (t) => {
+  await db`INSERT INTO members(id,username,password_hash,admin_role)
+    VALUES ('primary','primary','test','owner'), ('secondary','secondary','test','admin'), ('ordinary','admin','test','member')`;
+  const session = jiti('../lib/session.ts');
+  let current = 'ordinary';
+  t.mock.method(session, 'requireSession', async () => ({userId:current, username:'admin'}));
+  const { GET } = jiti('../app/api/sayim/gecmis/route.ts');
+  const report = () => GET(new Request('http://localhost/api/sayim/gecmis?view=farklar'));
+  const ordinary = await report();
+  assert.equal(ordinary.status,403);
+  assert.match(ordinary.headers.get('cache-control'),/no-store/);
+  assert.deepEqual((await ordinary.json()).entries,[]);
+  assert.equal((await counts.getCountDifferences()).error,'forbidden');
+  assert.equal((await counts.getStockCountDays()).success,true);
+  assert.equal((await actions.setMemberAdmin('ordinary',true)).success,false);
+  assert.equal((await actions.setMemberAdmin('secondary',false)).success,false);
+  assert.equal((await actions.deleteMember('primary')).success,false);
+  assert.equal((await actions.deleteMember('secondary')).success,false);
+  assert.equal((await actions.updateMemberPassword('primary','new-password')).success,false);
+  assert.equal((await actions.listMembers()).canManageAdmins,false);
+  assert.equal((await actions.getBackupOverview()).error,'forbidden');
+  const {POST}=jiti('../app/api/backup/route.ts');
+  assert.equal((await POST(new Request('http://localhost/api/backup',{method:'POST'}))).status,403);
+  current='secondary';
+  assert.equal((await report()).status,200);
+  assert.equal((await actions.listMembers()).canManageAdmins,false);
+  assert.equal((await actions.setMemberAdmin('ordinary',true)).success,false);
+  assert.equal((await actions.setMemberAdmin('primary',false)).success,false);
+  current='primary';
+  assert.equal((await report()).status,200);
+  assert.equal((await actions.listMembers()).canManageAdmins,true);
+  assert.equal((await actions.setMemberAdmin('primary',false)).success,false);
+  assert.equal((await actions.deleteMember('primary')).success,false);
+  assert.equal((await actions.setMemberAdmin('ordinary',true)).success,true);
+  assert.equal((await actions.listMembers()).members.find(m=>m.id==='ordinary').adminRole,'admin');
+  current='ordinary';
+  assert.equal((await report()).status,200);
+  assert.equal((await actions.setMemberAdmin('secondary',false)).success,false);
+  current='primary';
+  assert.equal((await actions.setMemberAdmin('ordinary',false)).success,true);
+  current='ordinary';
+  assert.equal((await report()).status,403);
+  current='removed';
+  assert.equal((await report()).status,401);
 });

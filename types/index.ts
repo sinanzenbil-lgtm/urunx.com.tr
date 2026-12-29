@@ -398,7 +398,10 @@ export interface User {
     salesToptan?: boolean;
 }
 
+export type AdminRole = 'owner' | 'admin' | 'member';
+
 export type MemberPublic = {
+    adminRole: AdminRole;
     id: string;
     username: string;
     firstName: string;

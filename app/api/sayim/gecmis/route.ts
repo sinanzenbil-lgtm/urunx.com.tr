@@ -51,5 +51,6 @@ export async function GET(request: Request) {
   }
   if (result.success) return Response.json(result, { headers });
   if (result.error === 'unauthorized') return failure(401, 'unauthorized');
+  if (result.error === 'forbidden') return failure(403, 'Bu rapora erişim yetkiniz yok.');
   return failure(500, 'Liste yüklenemedi. Lütfen yeniden deneyin.');
 }

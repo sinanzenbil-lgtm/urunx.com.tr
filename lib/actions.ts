@@ -1,7 +1,8 @@
 'use server';
 
 import { readBackupOverview, type BackupOverview } from './backup';
-import { sql } from './db';
+import { getSql, sql } from './db';
+import { getMemberAccess } from './member-access';
 import { hashPassword, verifyPassword } from './password';
 import { createSession, requireSession } from './session';
 import {
@@ -1586,6 +1587,7 @@ async function ensureMembersTable() {
             last_name TEXT NOT NULL DEFAULT '',
             company_name TEXT NOT NULL DEFAULT '',
             menu_routes JSONB NOT NULL DEFAULT '[]'::jsonb,
+            admin_role TEXT NOT NULL DEFAULT 'member',
             sales_perakende BOOLEAN NOT NULL DEFAULT true,
             sales_toptan BOOLEAN NOT NULL DEFAULT true,
             created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
@@ -1637,20 +1639,16 @@ export async function completeFirstSetup(payload: {
         const id = crypto.randomUUID();
         const pwHash = hashPassword(password);
         const routesJson = JSON.stringify(ALL_MENU_KEYS);
-        await sql`
-            INSERT INTO members (id, username, password_hash, first_name, last_name, company_name, menu_routes, sales_perakende, sales_toptan)
-            VALUES (
-                ${id},
-                ${username},
-                ${pwHash},
-                ${firstName},
-                ${lastName},
-                ${companyName},
-                ${routesJson}::jsonb,
-                true,
-                true
-            );
-        `;
+        const db = getSql();
+        // Aynı anda iki kurulum isteği gelse de tek ana admin oluşturulur.
+        const [, created] = await db.transaction([
+            db`LOCK TABLE members IN SHARE ROW EXCLUSIVE MODE`,
+            db`INSERT INTO members (id, username, password_hash, first_name, last_name, company_name, menu_routes, admin_role)
+               SELECT ${id}, ${username}, ${pwHash}, ${firstName}, ${lastName}, ${companyName}, ${routesJson}::jsonb, 'owner'
+               WHERE NOT EXISTS (SELECT 1 FROM members)
+               RETURNING id`,
+        ]);
+        if (!created.length) return { success: false as const, error: 'already_setup' as const };
         const user: User = {
             id,
             username,
@@ -1777,12 +1775,12 @@ export async function loginWithUsername(username: string, password: string) {
     }
 }
 
-export async function listMembers(): Promise<{ success: boolean; members: MemberPublic[]; error?: unknown }> {
+export async function listMembers(): Promise<{ success: boolean; members: MemberPublic[]; canManageAdmins?: boolean; canBackup?: boolean; error?: unknown }> {
     try {
-        await requireSession();
-        await ensureMembersTable();
+        const access = await getMemberAccess();
+        if (!access.routes.includes('ayarlar')) return { success: false, members: [], error: 'forbidden' };
         const rows = await sql`
-            SELECT id, username, first_name, last_name, menu_routes, sales_perakende, sales_toptan
+            SELECT id, username, first_name, last_name, menu_routes, sales_perakende, sales_toptan, admin_role
             FROM members
             ORDER BY lower(username)
         `;
@@ -1790,6 +1788,7 @@ export async function listMembers(): Promise<{ success: boolean; members: Member
             const parsed = parseMenuRoutes(r.menu_routes);
             return {
                 id: String(r.id),
+                adminRole: r.admin_role === 'owner' ? 'owner' : r.admin_role === 'admin' ? 'admin' : 'member',
                 username: String(r.username),
                 firstName: String(r.first_name ?? ''),
                 lastName: String(r.last_name ?? ''),
@@ -1798,10 +1797,32 @@ export async function listMembers(): Promise<{ success: boolean; members: Member
                 salesToptan: r.sales_toptan !== false,
             };
         });
-        return { success: true, members };
+        return { success: true, members, canManageAdmins: access.canManageAdmins, canBackup: access.role !== 'member' };
     } catch (error) {
         console.error('listMembers:', error);
         return { success: false, members: [], error };
+    }
+}
+
+export async function setMemberAdmin(memberId: string, grant: boolean) {
+    try {
+        const { userId } = await requireSession();
+        if (typeof memberId !== 'string' || !memberId || userId === memberId || typeof grant !== 'boolean') {
+            return { success: false, error: 'invalid' };
+        }
+        // Yetki kontrolü ve değişiklik tek SQL komutunda. Ana admin hiçbir zaman hedef olamaz.
+        const changed = await sql`
+            UPDATE members target SET admin_role = ${grant ? 'admin' : 'member'}
+            WHERE target.id = ${memberId} AND target.admin_role = ${grant ? 'member' : 'admin'}
+              AND EXISTS (SELECT 1 FROM members actor WHERE actor.id = ${userId} AND actor.admin_role = 'owner')
+            RETURNING target.id
+        `;
+        if (!changed.length) return { success: false, error: 'forbidden' };
+        revalidatePath('/ayarlar');
+        revalidatePath('/sayim/gecmis', 'layout');
+        return { success: true };
+    } catch {
+        return { success: false, error: 'server' };
     }
 }
 
@@ -1815,8 +1836,8 @@ export async function createMember(payload: {
     salesToptan: boolean;
 }) {
     try {
-        await requireSession();
-        await ensureMembersTable();
+        const access = await getMemberAccess();
+        if (!access.routes.includes('ayarlar')) return { success: false as const, error: 'forbidden' };
         const firstName = (payload.firstName || '').trim();
         const lastName = (payload.lastName || '').trim();
         const username = (payload.username || '').trim();
@@ -1866,16 +1887,15 @@ export async function createMember(payload: {
     }
 }
 
-export async function deleteMember(memberId: string, currentUserId?: string) {
+export async function deleteMember(memberId: string) {
     try {
-        await requireSession();
-        await ensureMembersTable();
+        const access = await getMemberAccess();
+        if (!access.routes.includes('ayarlar')) return { success: false as const, error: 'forbidden' };
         const id = (memberId || '').trim();
         if (!id) return { success: false as const, error: 'id' };
-        if (currentUserId && id === currentUserId) return { success: false as const, error: 'self' };
-        const cnt = await sql`SELECT COUNT(*)::int AS c FROM members`;
-        if (Number((cnt[0] as { c: number }).c) <= 1) return { success: false as const, error: 'last' };
-        await sql`DELETE FROM members WHERE id = ${id}`;
+        if (id === access.userId) return { success: false as const, error: 'self' };
+        const removed = await sql`DELETE FROM members WHERE id = ${id} AND admin_role = 'member' RETURNING id`;
+        if (!removed.length) return { success: false as const, error: 'protected' };
         revalidatePath('/ayarlar');
         return { success: true as const };
     } catch (error) {
@@ -1886,9 +1906,9 @@ export async function deleteMember(memberId: string, currentUserId?: string) {
 
 export async function updateMemberPassword(memberId: string, newPassword: string) {
     try {
-        await requireSession();
-        await ensureMembersTable();
+        const { userId } = await requireSession();
         const id = (memberId || '').trim();
+        if (id !== userId) return { success: false as const, error: 'forbidden' };
         const pw = newPassword || '';
         if (!id) return { success: false as const, error: 'id' };
         if (pw.length < 4) return { success: false as const, error: 'weak' };
@@ -1907,7 +1927,8 @@ export async function getBackupOverview(): Promise<
     { success: true; overview: BackupOverview } | { success: false; error: string }
 > {
     try {
-        await requireSession();
+        const access = await getMemberAccess();
+        if (access.role === 'member' || !access.routes.includes('ayarlar')) return { success: false, error: 'forbidden' };
         const overview = await readBackupOverview();
         return { success: true, overview };
     } catch (error) {

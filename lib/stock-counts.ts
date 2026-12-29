@@ -3,7 +3,7 @@
 /** Sayım kaydı stoğu değiştirmez. Stok düzeltmesi ayrı bir önizleme ve onay gerektirir. */
 import { randomUUID } from 'node:crypto';
 import { getSql, sql } from './db';
-import { effectiveMenuRoutes } from './route-access';
+import { getMemberAccess } from './member-access';
 import { requireSession } from './session';
 import { STOCK_RECONCILIATION_SCHEMA } from './stock-reconciliation-schema';
 import type {
@@ -788,13 +788,10 @@ export async function getStockSyncHistory(query = '', offset = 0): Promise<Count
 export async function getCountDifferences(query = '', offset = 0, filters: DifferenceFilters = {}):
     Promise<CountPage<CountDifference> & { summary?: DifferenceSummary }> {
     try {
-        const session = await requireSession();
+        const access = await getMemberAccess();
+        if (!access.canViewDifferences) throw new Error('forbidden');
         const db = getSql();
-        const [member] = await db`SELECT menu_routes FROM members WHERE id = ${session.userId}`;
-        if (!member || !Array.isArray(member.menu_routes)) throw new Error('unauthorized');
-        const routes = effectiveMenuRoutes({ companyName: '', menuRoutes: member.menu_routes });
-        if (!routes.includes('sayim')) throw new Error('unauthorized');
-        const showCost = routes.includes('raporlar');
+        const showCost = access.routes.includes('raporlar');
         const { from = '', to = '', basis, direction, order } = filters;
         if ((from && !DAY_PATTERN.test(from)) || (to && !DAY_PATTERN.test(to)) || (from && to && from > to)) {
             throw new Error('Geçersiz tarih aralığı.');

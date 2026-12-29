@@ -622,6 +622,9 @@ async function* sqlDumpStream(ctx: BackupContext): AsyncGenerator<string> {
       continue;
     }
     yield createTableStatement(table, columns);
+    if (table === 'members' && columns.some((column) => column.column === 'admin_role')) {
+      yield "ALTER TABLE members ADD COLUMN IF NOT EXISTS admin_role TEXT NOT NULL DEFAULT 'member';\n";
+    }
     if (table === COUNT_TABLE && columns.some((column) => column.column === 'additions')) {
       yield "ALTER TABLE stock_counts ADD COLUMN IF NOT EXISTS additions JSONB NOT NULL DEFAULT '[]'::jsonb;\n";
     }
