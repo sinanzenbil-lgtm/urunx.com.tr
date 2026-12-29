@@ -6,8 +6,8 @@ import { getProductCounts, getStockCountReport } from '@/lib/stock-counts';
 import { formatCountDay, formatCountNumber, formatCountTime } from '@/lib/stock-count-format';
 import type { StockCountReportEntry } from '@/types';
 import { CountDialog, type CountAction } from './count-dialog';
-import { HistoryHeader } from './history-header';
-import { useHistoryList } from './history-list';
+import Link from 'next/link';
+import { HistoryRows, useHistoryList } from './history-list';
 import { signed } from './sync-summary';
 
 function display(value: number | null) {
@@ -51,6 +51,11 @@ function DailyTotals({ entries }: { entries: StockCountReportEntry[] }) {
           </div>
         ))}
       </dl>
+      {entries.some((entry) => entry.additions.length > 0) && (
+        <p className="text-xs text-violet-300">
+          Birleşik sayımların toplamı ilgili her günde görünür. Stok hesabında ilk sayım tarihi esas alınır.
+        </p>
+      )}
       {products.size < entries.length && (
         <p className="text-xs text-zinc-400">
           Sayılan adet {formatCountNumber(entries.length)} kaydın toplamıdır. Stok toplamlarında her ürünün son sayımı esas alındı.
@@ -71,6 +76,30 @@ function Figure({ label, value, color = 'text-zinc-200' }: { label: string; valu
   );
 }
 
+function MergedCount({ entry }: { entry: StockCountReportEntry }) {
+  const first = entry.additions[0];
+  if (!first) return null;
+  return (
+    <div className="min-w-0 space-y-1 rounded-lg bg-violet-500/10 px-3 py-2 text-xs leading-relaxed break-words text-zinc-300 lg:col-span-3">
+      <p className="font-semibold text-violet-200">Bu sayım birleştirildi · Toplam {display(entry.quantity)} adet</p>
+      <p>İlk sayım · {formatCountDay(entry.day, false)} · {formatCountTime(entry.createdAt)} · {display(first.before)} adet</p>
+      {entry.additions.map((part, index) => {
+        const sum = part.before + part.quantity;
+        const adjusted = entry.additions[index + 1]?.before ?? entry.quantity;
+        return (
+          <div key={index}>
+            <p>Ekleme · {formatCountDay(part.day, false)} · {formatCountTime(part.at)} · {part.by}</p>
+            <p className="font-medium text-white tabular-nums">{display(part.before)} + {display(part.quantity)} = {display(sum)} adet</p>
+            {sum !== adjusted && (
+              <p className="text-violet-200">Toplam sonradan güncellendi · {display(sum)} → {display(adjusted)} adet</p>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function CountRow({ entry, open }: { entry: StockCountReportEntry; open: (action: CountAction) => void }) {
   const stock = dayStock(entry);
   const diff = stock === null ? null : entry.quantity - stock;
@@ -78,11 +107,11 @@ function CountRow({ entry, open }: { entry: StockCountReportEntry; open: (action
   const details = [entry.brand, entry.stockCode, entry.barcode].filter(Boolean).join(' · ');
 
   return (
-    <li className="grid gap-3 p-3 lg:grid-cols-[1fr_22rem_auto] lg:items-center">
+    <li className="grid gap-3 p-3 sm:p-4 lg:grid-cols-[1fr_22rem_auto] lg:items-center">
       <div className="min-w-0 space-y-0.5 break-words">
         <h2 className="text-sm font-semibold leading-snug text-white">{entry.name}</h2>
         <p className="text-xs text-zinc-400">{details}</p>
-        <p className="text-xs text-zinc-300">{[date, entry.countedBy].filter(Boolean).join(' · ')}</p>
+        <p className="text-xs text-zinc-300">{entry.additions.length > 0 && 'İlk sayım · '}{[date, entry.countedBy].filter(Boolean).join(' · ')}</p>
         {entry.matchedQuantity !== null && (
           <p className={entry.matchedQuantity === entry.quantity ? 'text-xs text-emerald-400' : 'text-xs text-amber-300'}>
             İlk stok {display(entry.stockAtCount)} · Eşitlenen {formatCountNumber(entry.matchedQuantity)} adet
@@ -94,7 +123,7 @@ function CountRow({ entry, open }: { entry: StockCountReportEntry; open: (action
       </div>
 
       <dl className="grid grid-cols-4 gap-1">
-        <Figure label="Sayılan" value={display(entry.quantity)} color="text-white" />
+        <Figure label={entry.additions.length ? 'Birleşik adet' : 'Sayılan'} value={display(entry.quantity)} color="text-white" />
         <Figure label="Sayım günü stok" value={display(stock)} />
         <Figure label="Güncel stok" value={display(entry.currentStock)} />
         <Figure
@@ -125,6 +154,7 @@ function CountRow({ entry, open }: { entry: StockCountReportEntry; open: (action
           <Trash2 className="h-4 w-4" />
         </button>
       </div>
+      <MergedCount entry={entry} />
     </li>
   );
 }
@@ -142,27 +172,32 @@ export function CountReport({ day }: { day?: string }) {
     : entries;
 
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
-      <HistoryHeader title={day ? formatCountDay(day) : 'Geçmiş Sayımlar'} day={Boolean(day)} />
-      {day && entries.length > 0 && <DailyTotals entries={entries} />}
+    <>
       {search}
-      {status || (visible.length ? (
-        <>
-          <p className="text-xs leading-relaxed text-zinc-400">
-            Fark, sayılan adetten sayım günü stoğu çıkarılarak hesaplanır. Güncelle yalnızca seçilen sayımı değiştirir.
-            Stoğu eşitle, sayımdan sonraki giriş ve çıkışları koruyarak güncel stoğu düzeltir.
-          </p>
-          <ul className="divide-y divide-zinc-800/80 rounded-xl border border-zinc-800 bg-zinc-950/60">
-            {visible.map((entry) => (
-              <CountRow key={entry.id} entry={entry} open={(action) => setDialog({ entry, action })} />
-            ))}
-          </ul>
-        </>
-      ) : (
-        <p className="py-8 text-center text-sm text-zinc-400">{needle ? 'Aramayla eşleşen kayıt yok.' : 'Sayım kaydı yok.'}</p>
-      ))}
+      {day && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-base font-semibold text-white sm:text-lg">{formatCountDay(day)}</h2>
+            <Link className="shrink-0 text-sm text-violet-300 hover:underline" href="/sayim/gecmis">Tüm günler</Link>
+          </div>
+          {entries.length > 0 && <DailyTotals entries={entries} />}
+        </div>
+      )}
+      {status || (
+        <HistoryRows empty={needle ? 'Aramayla eşleşen kayıt yok.' : 'Sayım kaydı yok.'}>
+          {visible.map((entry) => (
+            <CountRow key={entry.id} entry={entry} open={(action) => setDialog({ entry, action })} />
+          ))}
+        </HistoryRows>
+      )}
       {pagination}
+      {visible.length > 0 && (
+        <p className="text-xs leading-relaxed text-zinc-400">
+          Fark, sayılan adetten sayım günü stoğu çıkarılarak hesaplanır. Birleşik sayımlarda Güncelle tüm bağlı günlerdeki toplamı değiştirir.
+          Stoğu eşitle, sayımdan sonraki giriş ve çıkışları koruyarak güncel stoğu düzeltir.
+        </p>
+      )}
       {dialog && <CountDialog {...dialog} close={() => setDialog(null)} reload={reload} updateRows={updateRows} />}
-    </div>
+    </>
   );
 }

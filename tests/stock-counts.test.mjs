@@ -199,11 +199,15 @@ test('Ürün bazında liste sayfaları sayım atlamaz ve silinmiş ürünü de g
   assert.equal(new Set([...page.entries, ...next.entries].map((e) => e.id)).size, 61);
 });
 
-test('Eşitleme geçmişi JSON, CSV ve SQL yedeklerinde korunur', async () => {
+test('Ekleme, eşitleme ve geri alma bilgileri JSON, CSV ve SQL yedeklerinde korunur', async () => {
   await fixture('archive');
-  const { entry } = await counts.saveStockCount({ itemId: 'archive', quantity: 125 });
+  await counts.saveStockCount({ itemId: 'archive', quantity: 120 });
+  const { entry } = await counts.saveStockCount({
+    itemId: 'archive', quantity: 5, mode: 'add', previous: await recent('archive'),
+  });
   const { preview } = await counts.previewStockSync(entry.id);
-  assert.ok((await counts.applyStockSync(preview)).success);
+  const { record } = await counts.applyStockSync(preview);
+  assert.ok((await counts.undoStockSync((await counts.previewUndoStockSync(record.id)).preview)).success);
   const { backupEntries, createBackupContext } = jiti('../lib/backup.ts');
   const ctx = createBackupContext({ images: false, csv: true, sql: true, members: false }, 'Test');
   const files = {};
@@ -217,8 +221,152 @@ test('Eşitleme geçmişi JSON, CSV ve SQL yedeklerinde korunur', async () => {
     }
   }
   const history = JSON.parse(files['veri/stok-esitlemeleri.json']);
-  assert.ok(history.some((row) => row.count_id === entry.id && row.details.after === 125));
+  const saved = history.find((row) => row.count_id === entry.id).details;
+  assert.deepEqual([saved.after, saved.undo.from, saved.undo.to], [125, 125, 95]);
+  const archived = JSON.parse(files['veri/sayimlar.json']).find((row) => row.id === entry.id);
+  assert.deepEqual(archived.additions, entry.additions);
+  assert.match(files['tablolar/sayimlar.csv'], /120 \+ 5/);
+  assert.match(files['sql/geri-yukleme.sql'], /"before":120/);
+  assert.match(files['sql/geri-yukleme.sql'], /"undo":\{/);
   assert.match(files['tablolar/stok-esitlemeleri.csv'], /Mavi Tişört archive/);
   assert.match(files['sql/geri-yukleme.sql'], /INSERT INTO "stock_reconciliations"/);
   assert.equal(JSON.parse(files['yedek-bilgi.json']).kayitSayilari.stock_reconciliations, history.length);
+});
+
+async function syncItem(itemId, quantity) {
+  const previous = await recent(itemId);
+  const { entry } = await counts.saveStockCount({ itemId, quantity, ...(previous && { previous, mode: 'new' }) });
+  const { preview } = await counts.previewStockSync(entry.id);
+  const result = await counts.applyStockSync(preview);
+  assert.ok(result.success, result.error);
+  return result.record;
+}
+
+test('Geri alma sonraki hareketleri korur, çift onayı engeller ve sayımı silmez', async () => {
+  await fixture('undo-one');
+  const record = await syncItem('undo-one', 100);
+  const stale = (await counts.previewUndoStockSync(record.id)).preview;
+  assert.equal(stale.restored, 95);
+  await move('undo-one', 'IN', 8);
+  await move('undo-one', 'OUT', 3);
+  assert.equal((await counts.undoStockSync(stale)).success, false);
+  const { preview } = await counts.previewUndoStockSync(record.id);
+  assert.deepEqual([preview.before, preview.after, preview.current, preview.restored], [95, 100, 105, 100]);
+  assert.equal((await counts.undoStockSync({ ...preview, restored: 999 })).success, false);
+  assert.equal(await stock('undo-one'), 105);
+  const pair = await Promise.all([counts.undoStockSync(preview), counts.undoStockSync(preview)]);
+  assert.equal(pair.filter((r) => r.success).length, 1);
+  assert.equal(await stock('undo-one'), 100);
+  assert.equal((await counts.previewUndoStockSync(record.id)).success, false);
+  assert.equal((await counts.getStockSyncHistory('undo-one')).entries.length, 0);
+  const [report] = (await counts.getProductCounts('undo-one')).entries;
+  assert.deepEqual([report.quantity, report.stockAtCount, report.matchedQuantity], [100, 95, null]);
+  const [audit] = await db`SELECT details->'undo'->>'by' AS username,
+                                   (details->'undo'->>'from')::int AS previous,
+                                   (details->'undo'->>'to')::int AS restored
+                            FROM stock_reconciliations WHERE id = ${record.id}`;
+  assert.deepEqual([audit.username, audit.previous, audit.restored], ['Test', 105, 100]);
+  assert.ok((await counts.applyStockSync((await counts.previewStockSync(record.entryId)).preview)).success);
+  assert.equal(await stock('undo-one'), 105);
+});
+
+test('Eşitlemeler sonuncudan başlanarak geri alınır, arada yapılan sayım doğrulanabilir', async () => {
+  await fixture('undo-many', 50);
+  const first = await syncItem('undo-many', 40);
+  const last = await syncItem('undo-many', 60);
+  const blocked = (await counts.previewUndoStockSync(first.id)).preview;
+  assert.match(blocked.blockedReason, /daha yeni/);
+  assert.equal((await counts.undoStockSync({ ...blocked, blockedReason: null })).success, false);
+  assert.equal(await stock('undo-many'), 60);
+  for (const record of [last, first]) {
+    const { preview } = await counts.previewUndoStockSync(record.id);
+    assert.equal((await counts.undoStockSync(preview)).stock, record.before);
+  }
+  assert.equal(await stock('undo-many'), 50);
+  assert.equal((await counts.previewStockSync(last.entryId)).preview.blockedReason, null);
+  assert.equal((await counts.previewStockSync(first.entryId)).preview.blockedReason, null);
+});
+
+test('Stok eksiye düşecekse, ürün yoksa veya hareketler uyuşmuyorsa geri alma durur', async () => {
+  await fixture('undo-limit', 1);
+  const record = await syncItem('undo-limit', 6);
+  await move('undo-limit', 'OUT', 4);
+  const { preview } = await counts.previewUndoStockSync(record.id);
+  assert.match(preview.blockedReason, /eksiye/);
+  assert.equal((await counts.undoStockSync(preview)).success, false);
+  assert.equal(await stock('undo-limit'), 2);
+  await db`UPDATE items SET quantity = 50 WHERE id = 'undo-limit'`;
+  assert.match((await counts.previewUndoStockSync(record.id)).preview.blockedReason, /uyuşmuyor/);
+  await db`DELETE FROM items WHERE id = 'undo-limit'`;
+  assert.equal((await counts.previewUndoStockSync(record.id)).success, false);
+  assert.equal((await counts.getStockSyncHistory('undo-limit')).entries.length, 1);
+});
+
+test('Geri alma kaydı yazılamadığında stok ve eşitleme birlikte korunur', async (t) => {
+  await fixture('undo-failure');
+  const record = await syncItem('undo-failure', 70);
+  const { preview } = await counts.previewUndoStockSync(record.id);
+  await db`ALTER TABLE stock_reconciliations ADD CONSTRAINT test_undo_failure
+           CHECK (item_id <> 'undo-failure' OR details->'undo' IS NULL)`;
+  const errors = t.mock.method(console, 'error', () => {});
+  assert.equal((await counts.undoStockSync(preview)).success, false);
+  assert.match(String(errors.mock.calls[0].arguments[1]), /test_undo_failure/);
+  assert.equal(await stock('undo-failure'), 70);
+  assert.equal((await counts.getStockSyncHistory('undo-failure')).entries.length, 1);
+});
+
+test('Birleşen sayım iki günde aynı kaydı gösterir, düzenleme ve eşitleme ortak toplamı kullanır', async () => {
+  await fixture('combine', 25);
+  const { entry } = await counts.saveStockCount({ itemId: 'combine', quantity: 10 });
+  const [day] = await db`UPDATE stock_counts SET created_at = now() - interval '2 days',
+        count_day = to_char(now() AT TIME ZONE 'Europe/Istanbul' - interval '2 days', 'YYYY-MM-DD')
+        WHERE id = ${entry.id} RETURNING count_day`;
+  await move('combine', 'IN', 4);
+  const add = async (quantity) => counts.saveStockCount({
+    itemId: 'combine', quantity, mode: 'add', previous: await recent('combine'),
+  });
+  await add(7);
+  const { entry: merged } = await add(2);
+  assert.deepEqual(merged.additions.map((x) => [x.day, x.before, x.quantity]), [[entry.day, 10, 7], [entry.day, 17, 2]]);
+  assert.equal((await counts.getProductCounts('combine')).entries.length, 1);
+  const report = async (d) => (await counts.getStockCountReport(d)).entries.filter((r) => r.itemId === 'combine');
+  for (const d of [day.count_day, entry.day]) {
+    const rows = await report(d);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, entry.id);
+    assert.equal(rows[0].quantity, 19);
+    assert.ok((await counts.getStockCountDays()).days.some((r) => r.day === d && r.mergedCount > 0));
+    assert.equal((await counts.getStockCountsByDay(d)).entries.filter((r) => r.id === entry.id).length, 1);
+  }
+  const [today] = await report(entry.day);
+  assert.ok((await counts.updateStockCount({ entryId: today.id, quantity: 22, revision: today.revision })).success);
+  const [original] = await report(day.count_day);
+  assert.equal(original.quantity, 22);
+  assert.equal(original.additions.length, 2);
+  const { preview } = await counts.previewStockSync(original.id);
+  assert.equal(preview.after, 26);
+  assert.ok((await counts.applyStockSync(preview)).success);
+  assert.equal(await stock('combine'), 26);
+  assert.equal((await report(entry.day))[0].matchedQuantity, 22);
+  assert.equal((await counts.applyStockSync(preview)).success, false);
+});
+
+test('Eşitlenen sayıma aynı gün eklenirse sadece eklenen fark stoğa yansır', async () => {
+  await fixture('recombine', 50);
+  const original = await syncItem('recombine', 40);
+  await move('recombine', 'OUT', 3);
+  const previous = await recent('recombine');
+  const { entry } = await counts.saveStockCount({ itemId: 'recombine', quantity: 8, mode: 'add', previous });
+  assert.equal(entry.id, original.entryId);
+  assert.deepEqual((await recent('recombine')).lastAddition, entry.additions[0]);
+  const rows = (await counts.getStockCountReport(entry.day)).entries.filter((r) => r.itemId === 'recombine');
+  assert.equal(rows.length, 1);
+  assert.deepEqual([rows[0].quantity, rows[0].matchedQuantity, rows[0].currentStock], [48, 40, 37]);
+  const { preview } = await counts.previewStockSync(entry.id);
+  assert.equal(preview.after, 45);
+  const { record } = await counts.applyStockSync(preview);
+  assert.equal(await stock('recombine'), 45);
+  assert.ok((await counts.undoStockSync((await counts.previewUndoStockSync(record.id)).preview)).success);
+  assert.equal(await stock('recombine'), 37);
+  assert.equal((await recent('recombine')).quantity, 48);
 });

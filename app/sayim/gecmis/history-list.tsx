@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Loader2, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 
@@ -16,7 +16,19 @@ interface Rows<T> {
   hasMore?: boolean;
 }
 
-export function useHistoryList<T>(load: (query: string, offset: number) => Promise<Rows<T>>, localSearch = false) {
+export function HistoryRows({ children, empty }: { children: React.ReactNode[]; empty: string }) {
+  return children.length ? (
+    <ul className="divide-y divide-zinc-800/80 rounded-xl border border-zinc-800 bg-zinc-950/60">{children}</ul>
+  ) : (
+    <p className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-8 text-center text-sm text-zinc-400">{empty}</p>
+  );
+}
+
+export function useHistoryList<T>(
+  load: (query: string, offset: number) => Promise<Rows<T>>,
+  localSearch = false,
+  placeholder = 'Ürün adı, barkod veya stok kodu ara'
+) {
   const [query, setQuery] = useState('');
   const [request, setRequest] = useState({ term: '', offsets: [0] });
   const [result, setResult] = useState<(Rows<T> & { request: typeof request }) | null>(null);
@@ -42,19 +54,26 @@ export function useHistoryList<T>(load: (query: string, offset: number) => Promi
   }, [load, request, term, offset]);
 
   const reload = () => setRequest({ ...request });
+  const refreshAfterRemoval = () => {
+    if (offset > 0 && entries.length === 1) setRequest({ term, offsets: offsets.slice(0, -1) });
+    else reload();
+  };
   const search = (
-    <Input
-      type="search"
-      value={query}
-      onChange={(event) => {
-        const next = event.target.value;
-        setQuery(next);
-        if (!localSearch && next.trim() !== term) setRequest({ term: next.trim(), offsets: [0] });
-      }}
-      placeholder="Ürün adı, barkod veya stok kodu ara"
-      aria-label="Ürün adı, barkod veya stok kodu ara"
-      className="h-11 text-base"
-    />
+    <div className="relative">
+      <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-zinc-500" />
+      <Input
+        type="search"
+        value={query}
+        onChange={(event) => {
+          const next = event.target.value;
+          setQuery(next);
+          if (!localSearch && next.trim() !== term) setRequest({ term: next.trim(), offsets: [0] });
+        }}
+        placeholder={placeholder}
+        aria-label={placeholder}
+        className="h-11 rounded-lg pl-9 text-base placeholder:text-sm"
+      />
+    </div>
   );
   const status = !page ? (
     <div role="status" className="flex items-center justify-center gap-2 py-16 text-zinc-400">
@@ -77,5 +96,5 @@ export function useHistoryList<T>(load: (query: string, offset: number) => Promi
   function updateRows(change: (rows: T[]) => T[]) {
     setResult((current) => current?.request === request ? { ...current, entries: change(current.entries) } : current);
   }
-  return { entries, query, search, status, pagination, reload, updateRows };
+  return { entries, query, search, status, pagination, reload, refreshAfterRemoval, updateRows };
 }

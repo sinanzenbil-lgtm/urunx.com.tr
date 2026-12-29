@@ -11,8 +11,8 @@ import { QUOTE_STATUS_OPTIONS, type BackupOptions, type StockSyncPreview } from 
 import { RESTORE_SCRIPT } from './backup-restore-script';
 import { STOCK_RECONCILIATION_SCHEMA } from './stock-reconciliation-schema';
 
-/** 2. sürümde teklifler ve sayımlar, 3. sürümde stok eşitleme geçmişi eklendi. */
-export const BACKUP_FORMAT_VERSION = 3;
+/** 2. sürümde teklifler ve sayımlar, 3. sürümde eşitlemeler, 4. sürümde eklemeler ve geri alma bilgileri eklendi. */
+export const BACKUP_FORMAT_VERSION = 4;
 
 /**
  * Teklif tabloları uygulamada ilk kullanımda oluşturulur (lib/quotes.ts); Teklif ekranı
@@ -622,6 +622,9 @@ async function* sqlDumpStream(ctx: BackupContext): AsyncGenerator<string> {
       continue;
     }
     yield createTableStatement(table, columns);
+    if (table === COUNT_TABLE && columns.some((column) => column.column === 'additions')) {
+      yield "ALTER TABLE stock_counts ADD COLUMN IF NOT EXISTS additions JSONB NOT NULL DEFAULT '[]'::jsonb;\n";
+    }
     if (table === RECONCILIATION_TABLE) {
       for (const index of STOCK_RECONCILIATION_SCHEMA.slice(1)) yield `${index};\n`;
     }
@@ -976,7 +979,7 @@ export async function* backupEntries(ctx: BackupContext): AsyncGenerator<ZipEntr
         ctx,
         'tablolar/sayimlar.csv',
         csvStream(
-          ['Sayım Günü', 'Kayıt Zamanı', 'Ürün', 'Stok Kodu', 'Barkod', 'Marka', 'Sayılan Adet', 'Sayım Günü Stok', 'Sayan'],
+          ['Sayım Günü', 'Kayıt Zamanı', 'Ürün', 'Stok Kodu', 'Barkod', 'Marka', 'Sayılan Adet', 'Sayım Günü Stok', 'Sayan', 'Birleştirilen sayımlar'],
           (async function* () {
             for await (const row of pagedRows(stockCountsPage, PAGE_ROWS)) {
               yield [
@@ -989,6 +992,9 @@ export async function* backupEntries(ctx: BackupContext): AsyncGenerator<ZipEntr
                 Number(row.quantity) || 0,
                 row.stock_at_count ?? '',
                 row.counted_by,
+                Array.isArray(row.additions)
+                  ? row.additions.map((a) => trDateTime(a.at) + ' · ' + a.by + ' · ' + a.before + ' + ' + a.quantity).join(' / ')
+                  : '',
               ];
             }
           })()
@@ -1002,14 +1008,18 @@ export async function* backupEntries(ctx: BackupContext): AsyncGenerator<ZipEntr
         'tablolar/stok-esitlemeleri.csv',
         csvStream(
           ['Eşitleme Zamanı', 'İşlemi Yapan', 'Sayım Günü', 'Ürün', 'Stok Kodu', 'Barkod', 'Sayım Günü Stok',
-            'Sayılan Adet', 'Sonraki Hareket Sayısı', 'Giriş', 'Çıkış', 'Eşitleme Öncesi Stok', 'Eşitleme Sonrası Stok'],
+            'Sayılan Adet', 'Sonraki Hareket Sayısı', 'Giriş', 'Çıkış', 'Eşitleme Öncesi Stok', 'Eşitleme Sonrası Stok',
+            'Geri Alma Zamanı', 'Geri Alan', 'Geri Alma Öncesi Stok', 'Geri Alma Sonrası Stok'],
           (async function* () {
             for await (const row of pagedRows(reconciliationsPage, PAGE_ROWS)) {
-              const details = row.details as StockSyncPreview;
+              const details = row.details as StockSyncPreview & {
+                undo?: { at: string; by: string; from: number; to: number };
+              };
               yield [
                 trDateTime(row.synced_at), row.synced_by, details.day, details.name, details.stockCode, details.barcode,
                 details.stockAtCount, details.quantity, details.movementCount, details.incoming, details.outgoing,
                 details.before, details.after,
+                details.undo ? trDateTime(details.undo.at) : '', details.undo?.by, details.undo?.from, details.undo?.to,
               ];
             }
           })()

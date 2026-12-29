@@ -63,6 +63,7 @@ function ItemSummary({ item }: { item: CountItem }) {
 }
 
 function RecentCountAlert({ count }: { count: RecentCount }) {
+  const last = count.lastAddition;
   const details = [
     `${formatCountNumber(count.quantity)} adet`,
     formatCountTime(count.countedAt) ? `saat ${formatCountTime(count.countedAt)}` : '',
@@ -75,7 +76,16 @@ function RecentCountAlert({ count }: { count: RecentCount }) {
         <Dialog.Title className="text-xl font-bold leading-snug">
           Bu ürün {formatCountDay(count.day, false)} tarihinde sayılmıştır.
         </Dialog.Title>
-        <Dialog.Description className="mt-2 break-words font-medium tabular-nums">{details.join(' · ')}</Dialog.Description>
+        <Dialog.Description className="mt-2 break-words font-medium tabular-nums">
+          {last ? (
+            <>
+              Birleşik toplam {formatCountNumber(count.quantity)} adet
+              <span className="block text-sm">
+                Son ekleme · {formatCountDay(last.day, false)} · {formatCountTime(last.at)} · +{formatCountNumber(last.quantity)} adet
+              </span>
+            </>
+          ) : details.join(' · ')}
+        </Dialog.Description>
       </div>
     </div>
   );
@@ -86,7 +96,7 @@ function AdditionReview({ count, amount }: { count: RecentCount; amount: number 
     <>
       <Dialog.Title className="text-xl font-bold text-white">Eklemeyi onaylıyor musunuz?</Dialog.Title>
       <Dialog.Description className="text-zinc-200">
-        {formatCountDay(count.day, false)} günü saat {formatCountTime(count.countedAt)} itibarıyla sayılan{' '}
+        {formatCountDay(count.day, false)} günü saat {formatCountTime(count.countedAt)} itibarıyla başlayan sayımdaki{' '}
         <strong>{formatCountNumber(count.quantity)} adedin</strong> üzerine <strong>{formatCountNumber(amount)} adet</strong> eklenecek.
         <span className="sr-only"> Yeni toplam {formatCountNumber(count.quantity + amount)} adet.</span>
       </Dialog.Description>
@@ -101,7 +111,7 @@ function AdditionReview({ count, amount }: { count: RecentCount; amount: number 
           <dt>Yeni toplam</dt><dd>{formatCountNumber(count.quantity + amount)} adet</dd>
         </div>
       </dl>
-      <p className="text-sm text-zinc-400">Yalnızca önceki sayım güncellenecek. Ürün stoğu değişmeyecek.</p>
+      <p className="text-sm text-zinc-400">Sayımlar birleştirilecek. İlgili günlerde aynı toplam görünecek. Ürün stoğu değişmeyecek.</p>
     </>
   );
 }
@@ -261,10 +271,9 @@ export default function SayimPage() {
         { description: selected.name }
       );
       setToday((current) => {
-        // Geçmiş güne eklenen miktar bugünün sayımına dahil edilmez.
-        if (step === 'confirm' && current.day !== entry.day) return current;
-        const entries = current.day === entry.day ? current.entries : [];
-        return { day: entry.day, entries: [entry, ...entries.filter((row) => row.id !== entry.id)] };
+        const day = entry.additions.at(-1)?.day ?? entry.day;
+        const entries = current.day === day ? current.entries : [];
+        return { day, entries: [entry, ...entries.filter((row) => row.id !== entry.id)] };
       });
       closeSheet();
     } catch {
@@ -349,6 +358,9 @@ export default function SayimPage() {
             Bugün{' '}
             <span className="font-semibold text-white tabular-nums">{formatCountNumber(todayTotals.entries)}</span> kayıt ·{' '}
             <span className="font-semibold text-white tabular-nums">{formatCountNumber(todayTotals.quantity)}</span> adet
+            {today.entries.some((entry) => entry.additions.length > 0) && (
+              <span className="block text-xs">Birleşik toplamlar dahil</span>
+            )}
           </div>
           {today.day && today.entries.length > 0 ? (
             <Link href={`/sayim/gecmis/${today.day}`} onClick={() => toast.dismiss()} className="shrink-0 text-sm text-primary hover:underline">
@@ -360,8 +372,15 @@ export default function SayimPage() {
           <ul className="mt-2 divide-y divide-zinc-800/80">
             {recentEntries.map((entry) => (
               <li key={entry.id} className="flex items-center gap-3 py-2">
-                <span className="w-11 shrink-0 text-xs tabular-nums text-zinc-500">{formatCountTime(entry.createdAt)}</span>
-                <span className="min-w-0 flex-1 truncate text-sm text-zinc-200">{entry.name}</span>
+                <span className="w-11 shrink-0 text-xs tabular-nums text-zinc-500">{formatCountTime(entry.additions.at(-1)?.at ?? entry.createdAt)}</span>
+                <span className="min-w-0 flex-1 text-sm text-zinc-200">
+                  <span className="block truncate">{entry.name}</span>
+                  {entry.additions.length > 0 && (
+                    <span className="block text-xs text-violet-300">
+                      Birleştirildi · Son ekleme +{formatCountNumber(entry.additions.at(-1)!.quantity)}
+                    </span>
+                  )}
+                </span>
                 <span className="shrink-0 text-sm font-semibold tabular-nums text-white">{formatCountNumber(entry.quantity)}</span>
               </li>
             ))}

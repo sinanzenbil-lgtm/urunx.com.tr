@@ -262,8 +262,8 @@ const TABLES = [
     name: 'stock_counts',
     file: 'veri/sayimlar.json',
     sql:
-      'INSERT INTO stock_counts (id, count_day, item_id, barcode, stock_code, item_name, brand, quantity, counted_by, created_at, stock_at_count)' +
-      ' VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)',
+      'INSERT INTO stock_counts (id, count_day, item_id, barcode, stock_code, item_name, brand, quantity, counted_by, created_at, stock_at_count, additions)' +
+      ' VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::jsonb)',
     values: (r) => [
       r.id,
       orDefault(r.count_day, ''),
@@ -276,6 +276,7 @@ const TABLES = [
       orDefault(r.counted_by, null),
       orDefault(r.created_at, new Date()),
       orDefault(r.stock_at_count, null),
+      JSON.stringify(r.additions ?? []),
     ],
   },
   {
@@ -372,6 +373,7 @@ const COUNT_SCHEMA = [
     'created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP, ' +
     'stock_at_count INTEGER)',
   'ALTER TABLE stock_counts ADD COLUMN IF NOT EXISTS stock_at_count INTEGER',
+  "ALTER TABLE stock_counts ADD COLUMN IF NOT EXISTS additions JSONB NOT NULL DEFAULT '[]'::jsonb",
   'CREATE INDEX IF NOT EXISTS stock_counts_day_idx ON stock_counts(count_day, created_at)',
   'CREATE INDEX IF NOT EXISTS stock_counts_item_day_idx ON stock_counts(item_id, count_day)',
 ];

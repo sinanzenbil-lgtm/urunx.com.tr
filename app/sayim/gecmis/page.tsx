@@ -1,80 +1,56 @@
 'use client';
 
-/** Geçmiş Sayımlar: sayım yapılan günlerin listesi. Bir güne dokununca o günün sayımları açılır. */
-
-import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { CalendarDays, ChevronRight, Loader2 } from 'lucide-react';
-import { HistoryHeader } from './history-header';
-import * as countActions from '@/lib/stock-counts';
+import { CalendarDays, ChevronRight } from 'lucide-react';
+import { getStockCountDays } from '@/lib/stock-counts';
 import { formatCountDay, formatCountNumber } from '@/lib/stock-count-format';
-import type { StockCountDay } from '@/types';
+import { HistoryRows, useHistoryList } from './history-list';
+
+async function loadDays() {
+  const { success, days, error } = await getStockCountDays();
+  return { success, entries: days, error };
+}
 
 export default function GecmisSayimlarPage() {
-  const [loading, setLoading] = useState(true);
-  const [days, setDays] = useState<StockCountDay[]>([]);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await countActions.getStockCountDays();
-        if (cancelled) return;
-        if (res.success) setDays(res.days);
-        else setError(res.error === 'unauthorized' ? 'Oturum süreniz dolmuş. Lütfen yeniden giriş yapın.' : 'Sayımlar yüklenemedi.');
-      } catch {
-        if (!cancelled) setError('Bağlantı hatası, sayımlar yüklenemedi.');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const { entries, query, search, status } = useHistoryList(loadDays, true, 'Tarih veya gün ara');
+  const needle = query.trim().toLocaleLowerCase('tr-TR');
+  const days = entries.filter(({ day }) => {
+    const date = day.split('-').reverse().join('.');
+    return [day, date, formatCountDay(day)].join(' ').toLocaleLowerCase('tr-TR').includes(needle);
+  });
 
   return (
-    <div className="mx-auto max-w-xl space-y-4">
-      <HistoryHeader />
-
-      {loading ? (
-        <div className="flex items-center justify-center gap-2 py-16 text-zinc-400">
-          <Loader2 className="h-5 w-5 animate-spin" />
-          Yükleniyor…
-        </div>
-      ) : error ? (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">{error}</div>
-      ) : days.length === 0 ? (
-        <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-8 text-center">
-          <CalendarDays className="mx-auto h-8 w-8 text-zinc-600" />
-          <div className="mt-2 text-sm font-medium text-white">Henüz sayım yapılmamış</div>
-          <p className="mt-1 text-sm text-zinc-500">Sayım ekranında kaydedilen sayımlar burada gün gün listelenir.</p>
-        </div>
-      ) : (
-        <ul className="space-y-2">
+    <>
+      {search}
+      {status || (
+        <HistoryRows empty={needle ? 'Aramayla eşleşen gün yok.' : 'Henüz sayım yapılmamış.'}>
           {days.map((day) => (
             <li key={day.day}>
               <Link
                 href={`/sayim/gecmis/${day.day}`}
-                className="flex items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4 transition-colors hover:border-zinc-600 active:bg-zinc-900"
+                className="flex items-center gap-3 p-3 transition-colors hover:bg-white/5 sm:p-4"
               >
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-zinc-400">
-                  <CalendarDays className="h-5 w-5" />
-                </div>
+                <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-zinc-400">
+                  <CalendarDays className="size-5" />
+                </span>
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-base font-semibold text-white">{formatCountDay(day.day)}</div>
-                  <div className="mt-0.5 text-sm text-zinc-400 tabular-nums">
+                  <div className="font-semibold leading-snug text-white">{formatCountDay(day.day)}</div>
+                  <div className="mt-1 text-sm text-zinc-400 tabular-nums">
                     {formatCountNumber(day.productCount)} ürün · {formatCountNumber(day.entryCount)} kayıt ·{' '}
                     {formatCountNumber(day.totalQuantity)} adet
                   </div>
+                  {day.mergedCount > 0 && (
+                    <div className="mt-1 text-xs text-violet-300">
+                      {formatCountNumber(day.mergedCount)} birleşik sayım · Ortak toplam
+                    </div>
+                  )}
                 </div>
-                <ChevronRight className="h-5 w-5 shrink-0 text-zinc-600" />
+                <ChevronRight className="size-5 shrink-0 text-zinc-500" />
               </Link>
             </li>
           ))}
-        </ul>
+        </HistoryRows>
       )}
-    </div>
+    </>
   );
 }

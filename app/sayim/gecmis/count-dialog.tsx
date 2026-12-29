@@ -116,6 +116,16 @@ export function CountDialog({ entry, action, close, reload, updateRows }: Dialog
             {[entry.stockCode, entry.barcode].filter(Boolean).join(' · ')}
           </DialogDescription>
         </div>
+        {entry.additions.length > 0 && (
+          <p className="rounded-lg bg-violet-500/10 p-3 text-sm text-violet-200">
+            Birleşik sayım · {formatCountNumber(entry.quantity)} adet.{' '}
+            {action === 'delete'
+              ? 'İlk sayım ve tüm eklemeler bağlı oldukları günlerden silinecek.'
+              : action === 'edit'
+                ? 'Birleşik toplam tüm bağlı günlerde güncellenecek.'
+                : 'Birleşik toplam esas alınır. İlk sayımdan sonraki hareketler korunur.'}
+          </p>
+        )}
         {error ? (
           <p role="alert" className="rounded-lg bg-rose-500/10 p-3 text-sm text-rose-200">{error}</p>
         ) : action === 'sync' ? (
@@ -145,7 +155,7 @@ export function CountDialog({ entry, action, close, reload, updateRows }: Dialog
             </p>
             {action === 'edit' && (
               <label className="space-y-2 text-sm text-zinc-300">
-                Yeni sayılan adet
+                {entry.additions.length ? 'Yeni birleşik toplam' : 'Yeni sayılan adet'}
                 <Input
                   inputMode="numeric"
                   autoComplete="off"
@@ -166,7 +176,7 @@ export function CountDialog({ entry, action, close, reload, updateRows }: Dialog
               </label>
             )}
             <p className="text-sm text-zinc-400">
-              {action === 'edit' ? 'Yalnızca seçilen sayım değişir.' : 'Yalnızca seçilen sayım silinir.'}
+              {!entry.additions.length && (action === 'edit' ? 'Yalnızca seçilen sayım değişir.' : 'Yalnızca seçilen sayım silinir.')}
               {' '}Stok aynı kalır. Önceki eşitleme işlemleri geri alınmaz ve geçmişte kalır.
             </p>
           </>

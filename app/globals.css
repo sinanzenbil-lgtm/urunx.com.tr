@@ -124,3 +124,8 @@
     page-break-inside: avoid;
   }
 }
+
+/* Kısa ve uzun listeler arasında geçerken kaydırma çubuğu başlığı kaydırmasın. */
+html:has(.count-history) {
+  scrollbar-gutter: stable;
+}

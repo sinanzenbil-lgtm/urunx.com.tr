@@ -227,6 +227,7 @@ export const MENU_ROUTE_OPTIONS: { key: MenuRouteKey; label: string }[] = [
 export interface RecentCount {
     id: string;
     revision: string;
+    lastAddition: CountAddition | null;
     /** Sayım günü, Türkiye saatiyle: YYYY-AA-GG */
     day: string;
     quantity: number;
@@ -248,8 +249,17 @@ export interface CountItem {
     recentCount: RecentCount | null;
 }
 
+export interface CountAddition {
+    day: string;
+    at: string;
+    by: string;
+    before: number;
+    quantity: number;
+}
+
 /** Tek bir sayım kaydı. Üstüne ekleme ilk sayımın tarihini korur. */
 export interface StockCountEntry {
+    additions: CountAddition[];
     id: string;
     /** Sayım günü, Türkiye saatiyle: YYYY-AA-GG */
     day: string;
@@ -302,8 +312,22 @@ export interface StockSyncRecord extends StockSyncPreview {
     syncedBy: string;
 }
 
+export interface UndoSyncPreview {
+    id: string;
+    itemId: string;
+    revision: string;
+    before: number;
+    after: number;
+    current: number;
+    restored: number;
+    incoming: number;
+    outgoing: number;
+    blockedReason: string | null;
+}
+
 /** Geçmiş Sayımlar listesindeki bir gün. */
 export interface StockCountDay {
+    mergedCount: number;
     day: string;
     entryCount: number;
     productCount: number;

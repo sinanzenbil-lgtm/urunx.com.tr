@@ -7,7 +7,7 @@ import { requireSession } from './session';
 import { STOCK_RECONCILIATION_SCHEMA } from './stock-reconciliation-schema';
 import type {
     CountItem, RecentCount, StockCountDay, StockCountEntry, StockCountReportEntry,
-    StockSyncPreview, StockSyncRecord,
+    StockSyncPreview, StockSyncRecord, UndoSyncPreview,
 } from '@/types';
 
 type Row = Record<string, unknown>;
@@ -73,6 +73,7 @@ async function createStockCountsSchema(): Promise<void> {
     `;
     // Sayım anındaki sistem stoğu sonradan eklendi; önceki kayıtlarda boş (NULL) kalır
     await sql`ALTER TABLE stock_counts ADD COLUMN IF NOT EXISTS stock_at_count INTEGER`;
+    await sql`ALTER TABLE stock_counts ADD COLUMN IF NOT EXISTS additions JSONB NOT NULL DEFAULT '[]'::jsonb`;
     await sql`CREATE INDEX IF NOT EXISTS stock_counts_day_idx ON stock_counts(count_day, created_at)`;
     await sql`CREATE INDEX IF NOT EXISTS stock_counts_item_day_idx ON stock_counts(item_id, count_day)`;
     const db = getSql();
@@ -80,7 +81,7 @@ async function createStockCountsSchema(): Promise<void> {
 }
 
 /**
- * Tabloyu (yoksa) oluşturur. Sunucu örneği başına bir kez çalışır; mevcut tablolara dokunmaz.
+ * Tabloyu ve eksik sütunları sunucu örneği başına bir kez oluşturur.
  * İlk kullanımda iki sunucu örneği tabloyu aynı anda oluşturmaya kalkarsa Postgres, IF NOT
  * EXISTS olsa bile birine "duplicate key" hatası verebilir; bu yüzden kısa aralıkla yinelenir.
  */
@@ -109,6 +110,7 @@ function mapEntry(row: Row): StockCountEntry {
     return {
         id: String(row.id),
         day: String(row.count_day || ''),
+        additions: Array.isArray(row.additions) ? row.additions : [],
         itemId: row.item_id ? String(row.item_id) : null,
         name: String(row.item_name || ''),
         barcode: String(row.barcode || ''),
@@ -125,10 +127,11 @@ function latestCount() {
     const db = getSql();
     return db`
         SELECT sc.id AS recent_id, sc.count_day AS recent_day, sc.quantity AS recent_quantity,
-               sc.counted_by AS recent_by, sc.created_at AS recent_at, sc.xmin::text AS recent_revision
+               sc.counted_by AS recent_by, sc.created_at AS recent_at, sc.xmin::text AS recent_revision,
+               sc.additions->-1 AS last_addition
         FROM stock_counts sc
         WHERE sc.item_id = i.id
-          AND sc.count_day BETWEEN
+          AND COALESCE(sc.additions->-1->>'day', sc.count_day) BETWEEN
               to_char((statement_timestamp() AT TIME ZONE 'Europe/Istanbul')::date - INTERVAL '1 month', 'YYYY-MM-DD')
               AND to_char(statement_timestamp() AT TIME ZONE 'Europe/Istanbul', 'YYYY-MM-DD')
         ORDER BY sc.created_at DESC, sc.id DESC
@@ -141,6 +144,7 @@ function mapRecentCount(row: Row | undefined): RecentCount | null {
     return {
         id: String(row.recent_id),
         revision: String(row.recent_revision),
+        lastAddition: (row.last_addition ?? null) as RecentCount['lastAddition'],
         day: String(row.recent_day),
         quantity: Number(row.recent_quantity),
         countedBy: String(row.recent_by || ''),
@@ -293,9 +297,15 @@ export async function saveStockCount(input: {
                    END)
         `;
         const write = mode === 'add' ? db`
-            WITH chosen AS (${target})
-            UPDATE stock_counts sc SET quantity = sc.quantity + ${quantity}
-            FROM chosen c
+            WITH chosen AS (${target}), stamp AS (SELECT clock_timestamp() AS at)
+            UPDATE stock_counts sc
+            SET quantity = sc.quantity + ${quantity},
+                additions = sc.additions || jsonb_build_array(jsonb_build_object(
+                    'day', to_char(stamp.at AT TIME ZONE 'Europe/Istanbul', 'YYYY-MM-DD'),
+                    'at', stamp.at, 'by', ${session.username}::text,
+                    'before', sc.quantity, 'quantity', ${quantity}::int
+                ))
+            FROM chosen c CROSS JOIN stamp
             WHERE sc.id = c.recent_id AND sc.xmin::text = c.recent_revision
               AND sc.quantity BETWEEN 0 AND ${MAX_QUANTITY - quantity}
             RETURNING sc.*
@@ -333,20 +343,36 @@ export async function saveStockCount(input: {
     }
 }
 
+/** Aynı gün kaç kez eklenirse eklensin, birleşik kayıt o günün listesine bir kez girer. */
+function countDates() {
+    const db = getSql();
+    return db`
+        CROSS JOIN LATERAL (
+            SELECT day, MAX(at) AS last_at FROM (
+                SELECT sc.count_day AS day, sc.created_at AS at
+                UNION ALL
+                SELECT part->>'day', (part->>'at')::timestamptz FROM jsonb_array_elements(sc.additions) part
+            ) activity
+            GROUP BY day
+        ) dates
+    `;
+}
+
 /** Geçmiş Sayımlar: sayım yapılan günler, en yeni en üstte. */
 export async function getStockCountDays(): Promise<{ success: boolean; days: StockCountDay[]; error?: string }> {
     try {
         await requireSession();
         await ensureStockCountsSchema();
         const rows = (await sql`
-            SELECT count_day,
+            SELECT dates.day AS count_day,
                    COUNT(*)::int AS entry_count,
+                   COUNT(*) FILTER (WHERE jsonb_array_length(sc.additions) > 0)::int AS merged_count,
                    COUNT(DISTINCT COALESCE(item_id, barcode, item_name))::int AS product_count,
                    COALESCE(SUM(quantity), 0) AS total_quantity,
-                   MAX(created_at) AS last_at
-            FROM stock_counts
-            GROUP BY count_day
-            ORDER BY count_day DESC
+                   MAX(dates.last_at) AS last_at
+            FROM stock_counts sc ${countDates()}
+            GROUP BY dates.day
+            ORDER BY dates.day DESC
             LIMIT 1000
         `) as Row[];
         return {
@@ -354,6 +380,7 @@ export async function getStockCountDays(): Promise<{ success: boolean; days: Sto
             days: rows.map((row) => ({
                 day: String(row.count_day),
                 entryCount: Number(row.entry_count) || 0,
+                mergedCount: Number(row.merged_count) || 0,
                 productCount: Number(row.product_count) || 0,
                 totalQuantity: Number(row.total_quantity) || 0,
                 lastAt: toIso(row.last_at),
@@ -384,10 +411,10 @@ export async function getStockCountsByDay(
             target = String(today[0]?.today || '');
         }
         const rows = (await sql`
-            SELECT id, count_day, item_id, barcode, stock_code, item_name, brand, quantity, counted_by, created_at
-            FROM stock_counts
-            WHERE count_day = ${target}
-            ORDER BY created_at DESC, id
+            SELECT id, count_day, item_id, barcode, stock_code, item_name, brand, quantity, counted_by, created_at, additions
+            FROM stock_counts sc ${countDates()}
+            WHERE dates.day = ${target}
+            ORDER BY dates.last_at DESC, id
             LIMIT 20000
         `) as Row[];
         return { success: true, day: target, entries: rows.map(mapEntry) };
@@ -406,7 +433,7 @@ function reportFields() {
         sc.*, sc.xmin::text AS revision,
         (SELECT quantity FROM items WHERE id = sc.item_id) AS current_stock,
         (SELECT r.details->>'quantity' FROM stock_reconciliations r
-         WHERE r.count_id = sc.id ORDER BY r.synced_at DESC, r.id DESC LIMIT 1) AS matched_quantity
+         WHERE r.count_id = sc.id AND r.details->'undo' IS NULL ORDER BY r.synced_at DESC, r.id DESC LIMIT 1) AS matched_quantity
     `;
 }
 
@@ -420,9 +447,9 @@ export async function getStockCountReport(
         if (!DAY_PATTERN.test(target)) return { success: false, entries: [], error: 'Geçersiz tarih' };
         await ensureStockCountsSchema();
         const rows = await getSql()`
-            SELECT ${reportFields()} FROM stock_counts sc
-            WHERE sc.count_day = ${target}
-            ORDER BY sc.created_at DESC, sc.id
+            SELECT ${reportFields()} FROM stock_counts sc ${countDates()}
+            WHERE dates.day = ${target}
+            ORDER BY dates.last_at DESC, sc.id
         `;
         return { success: true, entries: rows.map(mapReportEntry) };
     } catch (error) {
@@ -518,10 +545,17 @@ function syncFacts(entryId: string) {
                 WHERE t.item_id = sc.item_id AND COALESCE(t.created_at, t.date) > sc.created_at
             ) m
             CROSS JOIN LATERAL (
-                SELECT COALESCE(SUM((h.details->>'after')::bigint - (h.details->>'before')::bigint), 0) AS adjustments,
-                       BOOL_OR(h.count_id <> sc.id AND (h.details->>'countedAt')::timestamptz > sc.created_at) AS newer_synced
+                -- Sayım eşitleme ile geri alma arasındaysa yalnız ters hareket sayımdan sonradır.
+                SELECT COALESCE(SUM(CASE
+                           WHEN h.synced_at >= sc.created_at AND h.details->'undo' IS NULL
+                               THEN (h.details->>'after')::bigint - (h.details->>'before')::bigint
+                           WHEN h.synced_at < sc.created_at AND (h.details->'undo'->>'at')::timestamptz >= sc.created_at
+                               THEN (h.details->>'before')::bigint - (h.details->>'after')::bigint
+                       END), 0) AS adjustments,
+                       BOOL_OR(h.details->'undo' IS NULL AND h.count_id <> sc.id
+                               AND (h.details->>'countedAt')::timestamptz > sc.created_at) AS newer_synced
                 FROM stock_reconciliations h
-                WHERE h.item_id = sc.item_id AND h.synced_at >= sc.created_at
+                WHERE h.item_id = sc.item_id
             ) r
             WHERE sc.id = ${entryId}
               AND sc.created_at IS NOT NULL AND sc.stock_at_count IS NOT NULL AND i.quantity IS NOT NULL
@@ -616,7 +650,8 @@ export async function getStockSyncHistory(query = '', offset = 0): Promise<Count
         await ensureStockCountsSchema();
         const rows = await getSql()`
             SELECT * FROM stock_reconciliations
-            WHERE strpos(lower(translate(concat_ws(' ', details->>'name', details->>'stockCode',
+            WHERE details->'undo' IS NULL
+              AND strpos(lower(translate(concat_ws(' ', details->>'name', details->>'stockCode',
                          details->>'barcode', synced_by), ${FOLD_FROM}, ${FOLD_TO})), ${searchTerm(query)}) > 0
             ORDER BY synced_at DESC, id DESC
             LIMIT ${PAGE_SIZE + 1} OFFSET ${pageOffset(offset)}
@@ -624,5 +659,98 @@ export async function getStockSyncHistory(query = '', offset = 0): Promise<Count
         return { success: true, entries: rows.slice(0, PAGE_SIZE).map(mapSyncRecord), hasMore: rows.length > PAGE_SIZE };
     } catch (error) {
         return { success: false, entries: [], hasMore: false, error: safeActionError(error) };
+    }
+}
+
+/** Yalnızca ürünün son etkin eşitlemesi geri alınabilir. Sonraki giriş ve çıkışlar korunur. */
+function undoFacts(id: string) {
+    const db = getSql();
+    return db`
+        WITH facts AS (
+            SELECT r.id, r.item_id, r.xmin::text || ':' || i.xmin::text AS revision,
+                   (r.details->>'before')::bigint AS old_stock, (r.details->>'after')::bigint AS synced_stock,
+                   i.quantity AS current_stock, m.*,
+                   EXISTS (
+                       SELECT 1 FROM stock_reconciliations newer
+                       WHERE newer.item_id = r.item_id AND newer.details->'undo' IS NULL
+                         AND (newer.synced_at, newer.id) > (r.synced_at, r.id)
+                   ) AS has_newer
+            FROM stock_reconciliations r
+            JOIN items i ON i.id = r.item_id
+            CROSS JOIN LATERAL (
+                SELECT COALESCE(SUM(t.quantity) FILTER (WHERE t.type = 'IN'), 0) AS incoming,
+                       COALESCE(SUM(t.quantity) FILTER (WHERE t.type = 'OUT'), 0) AS outgoing,
+                       BOOL_OR(t.type NOT IN ('IN','OUT') OR t.quantity < 0) AS invalid_movement
+                FROM transactions t
+                WHERE t.item_id = r.item_id AND COALESCE(t.created_at, t.date) > r.synced_at
+            ) m
+            WHERE r.id = ${id} AND r.details->'undo' IS NULL AND i.quantity IS NOT NULL
+              AND r.details->>'before' IS NOT NULL AND r.details->>'after' IS NOT NULL
+        )
+        SELECT id, item_id, old_stock + incoming - outgoing AS restored,
+               jsonb_build_object(
+                   'id', id, 'itemId', item_id, 'revision', revision, 'current', current_stock,
+                   'before', old_stock, 'after', synced_stock, 'incoming', incoming, 'outgoing', outgoing,
+                   'restored', old_stock + incoming - outgoing,
+                   'blockedReason', CASE
+                     WHEN has_newer THEN 'Bu üründe daha yeni bir eşitleme var. Önce en son eşitlemeyi geri alın.'
+                     WHEN invalid_movement OR current_stock <> synced_stock + incoming - outgoing
+                         THEN 'Güncel stok kayıtlı hareketlerle uyuşmuyor. Önce ürünün stok hareketlerini kontrol edin.'
+                     WHEN old_stock + incoming - outgoing < 0 THEN 'Geri alma stoğu eksiye düşüreceği için işlem silinemez.'
+                     WHEN old_stock + incoming - outgoing > 2147483647 THEN 'Hesaplanan stok kayıt sınırını aşıyor.'
+                   END
+               ) AS preview
+        FROM facts
+    `;
+}
+
+export async function previewUndoStockSync(id: string): Promise<{ success: boolean; preview?: UndoSyncPreview; error?: string }> {
+    try {
+        await requireSession();
+        await ensureStockCountsSchema();
+        const [row] = await undoFacts(id);
+        if (!row) return { success: false, error: 'Ürün bulunamadı veya eşitleme zaten geri alındı.' };
+        return { success: true, preview: row.preview };
+    } catch (error) {
+        console.error('Error previewing reconciliation undo:', error);
+        return { success: false, error: 'Stok kontrol edilemedi. İşlem yapılmadı.' };
+    }
+}
+
+/** Stok ve geçmiş birlikte güncellenir. Denetim ve ara sayımlar için işlem izi korunur. */
+export async function undoStockSync(preview: UndoSyncPreview): Promise<{ success: boolean; stock?: number; error?: string }> {
+    try {
+        const session = await requireSession();
+        if (!preview?.id || !preview.itemId || preview.blockedReason) {
+            return { success: false, error: 'Geri alma bilgisi geçersiz.' };
+        }
+        await ensureStockCountsSchema();
+        const db = getSql();
+        const [, , rows] = await db.transaction([
+            db`SELECT id FROM items WHERE id = ${preview.itemId} FOR UPDATE`,
+            db`SELECT id FROM stock_reconciliations WHERE id = ${preview.id} AND item_id = ${preview.itemId} FOR UPDATE`,
+            db`
+                WITH verified AS (${undoFacts(preview.id)}),
+                changed AS (
+                    UPDATE items i SET quantity = v.restored, updated_at = clock_timestamp()
+                    FROM verified v
+                    WHERE i.id = v.item_id AND v.preview->>'blockedReason' IS NULL
+                      AND v.preview = ${JSON.stringify(preview)}::jsonb
+                    RETURNING v.id, v.preview, i.quantity
+                )
+                UPDATE stock_reconciliations r
+                SET details = r.details || jsonb_build_object('undo', jsonb_build_object(
+                    'at', clock_timestamp(), 'by', ${session.username}::text,
+                    'from', c.preview->'current', 'to', c.quantity
+                ))
+                FROM changed c WHERE r.id = c.id
+                RETURNING c.quantity
+            `,
+        ]);
+        if (!rows.length) return { success: false, error: 'Stok veya eşitleme değişti. Listeyi yenileyip tekrar kontrol edin.' };
+        return { success: true, stock: Number(rows[0].quantity) };
+    } catch (error) {
+        console.error('Error undoing reconciliation:', error);
+        return { success: false, error: 'İşlem doğrulanamadı. Tekrar denemeden önce listeyi yenileyin.' };
     }
 }
