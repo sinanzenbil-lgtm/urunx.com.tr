@@ -24,6 +24,11 @@
 .DS_Store
 *.pem
 
+# Local database snapshots and release checks
+*.dump
+*.dump.partial
+/work/
+
 # debug
 npm-debug.log*
 yarn-debug.log*

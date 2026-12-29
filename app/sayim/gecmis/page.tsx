@@ -4,8 +4,8 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { ArrowLeft, CalendarDays, ChevronRight, Loader2 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { CalendarDays, ChevronRight, Loader2 } from 'lucide-react';
+import { HistoryHeader } from './history-header';
 import * as countActions from '@/lib/stock-counts';
 import { formatCountDay, formatCountNumber } from '@/lib/stock-count-format';
 import type { StockCountDay } from '@/types';
@@ -36,15 +36,7 @@ export default function GecmisSayimlarPage() {
 
   return (
     <div className="mx-auto max-w-xl space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <h1 className="text-2xl font-bold tracking-tight text-white">Geçmiş Sayımlar</h1>
-        <Link href="/sayim">
-          <Button variant="outline" className="gap-2 border-zinc-700">
-            <ArrowLeft className="h-4 w-4" />
-            Sayım
-          </Button>
-        </Link>
-      </div>
+      <HistoryHeader />
 
       {loading ? (
         <div className="flex items-center justify-center gap-2 py-16 text-zinc-400">

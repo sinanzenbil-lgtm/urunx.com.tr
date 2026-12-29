@@ -776,26 +776,27 @@ export async function addTransaction(itemId: string, transaction: Transaction) {
         const kind = String(transaction.kind || 'NORMAL');
         const channel = transaction.channel != null ? String(transaction.channel) : null;
 
-        // 1. Add transaction
-        await sql`
-      INSERT INTO transactions (id, item_id, customer_id, date, type, kind, quantity, channel, unit_price, total_price)
-      VALUES (${transaction.id}, ${itemId}, ${customerId}, ${transaction.date}, ${transaction.type}, ${kind}, ${transaction.quantity}, ${channel}, ${unitPrice}, ${totalPrice})
-    `;
-
-        // 2. Update item quantity
-        const item = await sql`SELECT quantity FROM items WHERE id = ${itemId}`;
-        if (item.length > 0) {
-            const currentQty = item[0].quantity;
-            const newQty = transaction.type === 'IN'
-                ? currentQty + transaction.quantity
-                : currentQty - transaction.quantity;
-
-            await sql`
-        UPDATE items 
-        SET quantity = ${newQty}, updated_at = ${new Date().toISOString()}
-        WHERE id = ${itemId}
-      `;
-        }
+        // Sayım ile aynı ürün kilidini kullan. Arada eşitleme yapılırsa eski bir
+        // stok değeriyle üzerine yazma. Hareketin zamanı da kilitten sonra alınır.
+        const changed = await sql`
+            WITH target AS (
+                SELECT id FROM items WHERE id = ${itemId} FOR UPDATE
+            ), movement AS (
+                INSERT INTO transactions (id, item_id, customer_id, date, type, kind, quantity, channel,
+                                          unit_price, total_price, created_at)
+                SELECT ${transaction.id}, id, ${customerId}, ${transaction.date}, ${transaction.type},
+                       ${kind}, ${transaction.quantity}, ${channel}, ${unitPrice}, ${totalPrice}, clock_timestamp()
+                FROM target
+                RETURNING item_id, type, quantity
+            )
+            UPDATE items i
+            SET quantity = COALESCE(i.quantity, 0) + CASE WHEN m.type = 'IN' THEN m.quantity ELSE -m.quantity END,
+                updated_at = clock_timestamp()
+            FROM movement m
+            WHERE i.id = m.item_id
+            RETURNING i.id
+        `;
+        if (!changed.length) return { success: false, error: 'Ürün bulunamadı' };
 
         revalidatePath('/urunler');
         return { success: true };

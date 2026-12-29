@@ -7,11 +7,12 @@
  */
 import { sql } from './db';
 import type { ZipEntryInput } from './zip-stream';
-import { QUOTE_STATUS_OPTIONS, type BackupOptions } from '@/types';
+import { QUOTE_STATUS_OPTIONS, type BackupOptions, type StockSyncPreview } from '@/types';
 import { RESTORE_SCRIPT } from './backup-restore-script';
+import { STOCK_RECONCILIATION_SCHEMA } from './stock-reconciliation-schema';
 
-/** 2: teklif tabloları (quotes, quote_items, quote_settings) ve sayımlar (stock_counts) pakete eklendi. */
-export const BACKUP_FORMAT_VERSION = 2;
+/** 2. sürümde teklifler ve sayımlar, 3. sürümde stok eşitleme geçmişi eklendi. */
+export const BACKUP_FORMAT_VERSION = 3;
 
 /**
  * Teklif tabloları uygulamada ilk kullanımda oluşturulur (lib/quotes.ts); Teklif ekranı
@@ -21,9 +22,10 @@ const QUOTE_TABLES = ['quotes', 'quote_items', 'quote_settings'] as const;
 
 /** Sayım kayıtları (lib/stock-counts.ts). O da ilk kullanımda oluşturulur; başka tabloya bağı yoktur. */
 const COUNT_TABLE = 'stock_counts' as const;
+const RECONCILIATION_TABLE = 'stock_reconciliations' as const;
 
 /** Veritabanında bulunmayabilen tablolar: yoksa pakete eklenmez, uyarı da üretilmez. */
-const OPTIONAL_TABLES: readonly string[] = [...QUOTE_TABLES, COUNT_TABLE];
+const OPTIONAL_TABLES = [...QUOTE_TABLES, COUNT_TABLE, RECONCILIATION_TABLE] as const;
 
 /** Yedeklenen tablolar (silme/ekleme sırası FK'lere göre ayarlanır). */
 const BACKUP_TABLES = [
@@ -33,8 +35,7 @@ const BACKUP_TABLES = [
   'customer_payments',
   'company_settings',
   'members',
-  ...QUOTE_TABLES,
-  COUNT_TABLE,
+  ...OPTIONAL_TABLES,
 ] as const;
 
 const QUOTE_STATUS_LABELS: Record<string, string> = Object.fromEntries(
@@ -298,6 +299,9 @@ const quoteSettingsPage: PageFetcher = (lastId, limit) =>
 const stockCountsPage: PageFetcher = (lastId, limit) =>
   sql`SELECT * FROM stock_counts WHERE id > ${lastId} ORDER BY id LIMIT ${limit}`;
 
+const reconciliationsPage: PageFetcher = (lastId, limit) =>
+  sql`SELECT * FROM stock_reconciliations WHERE id > ${lastId} ORDER BY id LIMIT ${limit}`;
+
 async function fetchCompanySettings(): Promise<Row | null> {
   try {
     const rows = (await sql`SELECT * FROM company_settings ORDER BY updated_at DESC LIMIT 1`) as Row[];
@@ -318,6 +322,7 @@ const COUNT_QUERIES: Record<string, () => Promise<unknown>> = {
   quote_items: () => sql`SELECT COUNT(*)::int AS c FROM quote_items`,
   quote_settings: () => sql`SELECT COUNT(*)::int AS c FROM quote_settings`,
   stock_counts: () => sql`SELECT COUNT(*)::int AS c FROM stock_counts`,
+  stock_reconciliations: () => sql`SELECT COUNT(*)::int AS c FROM stock_reconciliations`,
 };
 
 /** Tablo başına kayıt sayısı. Tablo yoksa -1 döner (kurulum yapılmamış olabilir). */
@@ -402,7 +407,7 @@ export async function readBackupOverview(): Promise<BackupOverview> {
   const othersBytes =
     (rowCount('customers') + rowCount('customer_payments') + rowCount('members') + rowCount('quote_items') + rowCount('stock_counts')) *
       220 +
-    rowCount('quotes') * 400;
+    rowCount('quotes') * 400 + rowCount(RECONCILIATION_TABLE) * 550;
 
   return {
     counts,
@@ -591,7 +596,7 @@ async function* sqlDumpStream(ctx: BackupContext): AsyncGenerator<string> {
   const schema = await readSchema();
   const columnsOf = (table: string) => schema.filter((c) => c.table === table);
   const includeMembers = ctx.options.members;
-  const isOptional = (table: string) => OPTIONAL_TABLES.includes(table);
+  const isOptional = (table: string) => OPTIONAL_TABLES.some((optional) => optional === table);
 
   yield `-- =====================================================================\n`;
   yield `-- URUNX STOK TAKİP — TAM SİSTEM YEDEĞİ (SQL geri yükleme dosyası)\n`;
@@ -617,11 +622,14 @@ async function* sqlDumpStream(ctx: BackupContext): AsyncGenerator<string> {
       continue;
     }
     yield createTableStatement(table, columns);
+    if (table === RECONCILIATION_TABLE) {
+      for (const index of STOCK_RECONCILIATION_SCHEMA.slice(1)) yield `${index};\n`;
+    }
   }
   yield `\n-- --- Mevcut kayıtların temizlenmesi ---------------------------------\n`;
   // Teklif ve sayım tabloları yalnızca kaynakta varsa (yukarıda oluşturulduysa) temizlenir;
   // teklifler ürün ve carilere bağlı olduğu için onlardan önce silinir.
-  for (const table of ['quote_items', 'quotes', 'quote_settings', COUNT_TABLE]) {
+  for (const table of ['quote_items', 'quotes', 'quote_settings', COUNT_TABLE, RECONCILIATION_TABLE]) {
     if (columnsOf(table).length) yield `DELETE FROM ${quoteIdent(table)};\n`;
   }
   yield `DELETE FROM "transactions";\n`;
@@ -647,7 +655,8 @@ async function* sqlDumpStream(ctx: BackupContext): AsyncGenerator<string> {
     { table: 'quotes', rows: pagedRows(quotesPage, PAGE_ROWS), batch: 100 },
     { table: 'quote_items', rows: pagedRows(quoteItemsPage, PAGE_ROWS), batch: 100 },
     { table: 'quote_settings', rows: pagedRows(quoteSettingsPage, PAGE_ROWS), batch: 1 },
-    { table: COUNT_TABLE, rows: pagedRows(stockCountsPage, PAGE_ROWS), batch: 100 }
+    { table: COUNT_TABLE, rows: pagedRows(stockCountsPage, PAGE_ROWS), batch: 100 },
+    { table: RECONCILIATION_TABLE, rows: pagedRows(reconciliationsPage, PAGE_ROWS), batch: 100 }
   );
 
   for (const source of tableSources) {
@@ -676,7 +685,8 @@ function readmeText(ctx: BackupContext): string {
     'PAKET İÇERİĞİ',
     '-------------',
     'veri/                  Tüm tabloların JSON kopyası (ürünler, hareketler, cariler,',
-    '                       tahsilat/ödemeler, teklifler, sayımlar, şirket ayarları' + (o.members ? ', üyeler' : '') + ').',
+    '                       tahsilat/ödemeler, teklifler, sayımlar, stok eşitleme geçmişi,',
+    '                       şirket ayarları' + (o.members ? ', üyeler' : '') + ').',
   ];
   if (o.images) {
     lines.push(
@@ -814,6 +824,9 @@ export async function* backupEntries(ctx: BackupContext): AsyncGenerator<ZipEntr
   }
   if (existing.has(COUNT_TABLE)) {
     yield streamed(ctx, 'veri/sayimlar.json', jsonArrayStream(pagedRows(stockCountsPage, PAGE_ROWS)));
+  }
+  if (existing.has(RECONCILIATION_TABLE)) {
+    yield streamed(ctx, 'veri/stok-esitlemeleri.json', jsonArrayStream(pagedRows(reconciliationsPage, PAGE_ROWS)));
   }
 
   /* ---- tablolar/ (Excel) ---- */
@@ -976,6 +989,27 @@ export async function* backupEntries(ctx: BackupContext): AsyncGenerator<ZipEntr
                 Number(row.quantity) || 0,
                 row.stock_at_count ?? '',
                 row.counted_by,
+              ];
+            }
+          })()
+        )
+      );
+    }
+
+    if (existing.has(RECONCILIATION_TABLE)) {
+      yield streamed(
+        ctx,
+        'tablolar/stok-esitlemeleri.csv',
+        csvStream(
+          ['Eşitleme Zamanı', 'İşlemi Yapan', 'Sayım Günü', 'Ürün', 'Stok Kodu', 'Barkod', 'Sayım Günü Stok',
+            'Sayılan Adet', 'Sonraki Hareket Sayısı', 'Giriş', 'Çıkış', 'Eşitleme Öncesi Stok', 'Eşitleme Sonrası Stok'],
+          (async function* () {
+            for await (const row of pagedRows(reconciliationsPage, PAGE_ROWS)) {
+              const details = row.details as StockSyncPreview;
+              yield [
+                trDateTime(row.synced_at), row.synced_by, details.day, details.name, details.stockCode, details.barcode,
+                details.stockAtCount, details.quantity, details.movementCount, details.incoming, details.outgoing,
+                details.before, details.after,
               ];
             }
           })()

@@ -223,8 +223,10 @@ export const MENU_ROUTE_OPTIONS: { key: MenuRouteKey; label: string }[] = [
     { key: 'ayarlar', label: 'Ayarlar' },
 ];
 
-/** Bir ürünün bugünkü sayımı. Aynı ürün aynı gün yalnızca bir kez sayılabilir. */
-export interface TodayCount {
+/** Son bir aydaki en yeni bağımsız sayım. */
+export interface RecentCount {
+    id: string;
+    revision: string;
     /** Sayım günü, Türkiye saatiyle: YYYY-AA-GG */
     day: string;
     quantity: number;
@@ -243,11 +245,10 @@ export interface CountItem {
     stockCode: string;
     brand: string;
     image: string;
-    /** Ürün bugün sayıldıysa o sayım; sayılmadıysa null */
-    todayCount: TodayCount | null;
+    recentCount: RecentCount | null;
 }
 
-/** Tek bir sayım kaydı (her "Kaydet" bir satır). */
+/** Tek bir sayım kaydı. Üstüne ekleme ilk sayımın tarihini korur. */
 export interface StockCountEntry {
     id: string;
     /** Sayım günü, Türkiye saatiyle: YYYY-AA-GG */
@@ -267,10 +268,38 @@ export interface StockCountEntry {
  * bu ekrana gönderilir; sayım yapılan ekranda (kör sayım) kullanılmaz.
  */
 export interface StockCountReportEntry extends StockCountEntry {
+    revision: string;
+    /** Bu kayıt son eşitlendiğinde sayılan adet. */
+    matchedQuantity: number | null;
     /** Kaydedildiği andaki sistem stoğu; bu bilgi tutulmadan önceki kayıtlarda null */
     stockAtCount: number | null;
     /** Şu anki sistem stoğu; ürün silinmişse null */
     currentStock: number | null;
+}
+
+export interface StockSyncPreview {
+    entryId: string;
+    itemId: string;
+    name: string;
+    barcode: string;
+    stockCode: string;
+    day: string;
+    countedAt: string;
+    quantity: number;
+    stockAtCount: number;
+    movementCount: number;
+    incoming: number;
+    outgoing: number;
+    before: number;
+    after: number;
+    revision: string;
+    blockedReason: string | null;
+}
+
+export interface StockSyncRecord extends StockSyncPreview {
+    id: string;
+    syncedAt: string;
+    syncedBy: string;
 }
 
 /** Geçmiş Sayımlar listesindeki bir gün. */

@@ -1,9 +1,10 @@
+import { STOCK_RECONCILIATION_SCHEMA } from './stock-reconciliation-schema';
+
 /**
  * Yedek paketinin içine konan "araclar/geri-yukle.js" betiği.
  *
  * Paketten çıkan JSON dosyalarını ve görselleri okuyup veritabanına geri yazar.
- * Metin olarak tutulur; ZIP'e olduğu gibi eklenir. (Backtick/`${}` kullanmadan
- * yazıldı ki şablon dizesi içinde sorunsuz taşınabilsin.)
+ * Ortak eşitleme şeması paket oluşturulurken betiğe gömülür.
  */
 export const RESTORE_SCRIPT = String.raw`#!/usr/bin/env node
 /**
@@ -50,13 +51,10 @@ const MIME_BY_EXT = {
 function readJson(relativePath) {
   const file = path.join(root, relativePath);
   if (!fs.existsSync(file)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (error) {
-    console.error('Okunamadi: ' + relativePath, error.message);
-    return [];
-  }
+  // Bozuk bir dosya bos tablo gibi ele alinirsa hedefteki kayitlar silinir.
+  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!Array.isArray(parsed)) throw new Error('Gecersiz yedek dosyasi: ' + relativePath);
+  return parsed;
 }
 
 /** Gorsel ayri dosyada ise base64 data-url'e cevirir. */
@@ -280,6 +278,14 @@ const TABLES = [
       orDefault(r.stock_at_count, null),
     ],
   },
+  {
+    name: 'stock_reconciliations',
+    file: 'veri/stok-esitlemeleri.json',
+    sql:
+      'INSERT INTO stock_reconciliations (id, count_id, item_id, synced_at, synced_by, details)' +
+      ' VALUES ($1, $2, $3, $4, $5, $6::text::jsonb)',
+    values: (r) => [r.id, r.count_id, r.item_id, r.synced_at, r.synced_by, JSON.stringify(r.details)],
+  },
 ];
 
 /**
@@ -370,6 +376,8 @@ const COUNT_SCHEMA = [
   'CREATE INDEX IF NOT EXISTS stock_counts_item_day_idx ON stock_counts(item_id, count_day)',
 ];
 
+const RECONCILIATION_SCHEMA = ${JSON.stringify(STOCK_RECONCILIATION_SCHEMA)};
+
 /** "postgres" paketini once calisilan klasorde, sonra yedek klasorunde arar. */
 function loadPostgres() {
   const candidates = [
@@ -396,7 +404,17 @@ async function main() {
     process.exit(1);
   }
 
-  const data = TABLES.map((table) => ({ table, rows: readJson(table.file) }));
+  // Eksik dosya ile eski yedeklerde hic bulunmayan tabloyu ayirt et.
+  const manifestFile = path.join(root, 'yedek-bilgi.json');
+  const manifest = fs.existsSync(manifestFile) ? JSON.parse(fs.readFileSync(manifestFile, 'utf8')) : {};
+  const expected = new Set((manifest.dosyalar || []).map((file) => file.ad));
+  const data = TABLES.map((table) => {
+    const required = ['customers', 'items', 'transactions', 'customer_payments', 'company_settings'].includes(table.name);
+    if ((required || expected.has(table.file)) && !fs.existsSync(path.join(root, table.file))) {
+      throw new Error('Eksik yedek dosyasi: ' + table.file);
+    }
+    return { table, rows: readJson(table.file) };
+  });
 
   console.log('Yedek klasoru : ' + root);
   for (const entry of data) console.log('  ' + entry.table.name + ': ' + entry.rows.length + ' kayit');
@@ -407,6 +425,7 @@ async function main() {
   const hasQuotes = fs.existsSync(path.join(root, 'veri/teklifler.json'));
   const hasQuoteSettings = fs.existsSync(path.join(root, 'veri/teklif-ayarlari.json'));
   const hasCounts = fs.existsSync(path.join(root, 'veri/sayimlar.json'));
+  const hasReconciliations = fs.existsSync(path.join(root, 'veri/stok-esitlemeleri.json'));
   if (!hasQuotes) console.log('Not: bu yedekte teklif dosyalari yok; hedefteki teklifler oldugu gibi birakilacak.');
 
   // 'prefer': sunucu destekliyorsa SSL kullanir (Neon), yerel sunucuda duz baglanir
@@ -426,6 +445,10 @@ async function main() {
       if (hasCounts) {
         for (const statement of COUNT_SCHEMA) await tx.unsafe(statement);
         await tx.unsafe('DELETE FROM stock_counts');
+      }
+      if (hasReconciliations) {
+        for (const statement of RECONCILIATION_SCHEMA) await tx.unsafe(statement);
+        await tx.unsafe('DELETE FROM stock_reconciliations');
       }
       await tx.unsafe('DELETE FROM transactions');
       await tx.unsafe('DELETE FROM customer_payments');
@@ -451,5 +474,8 @@ async function main() {
   }
 }
 
-main();
+main().catch((error) => {
+  console.error('Geri yukleme baslatilamadi:', error.message);
+  process.exitCode = 1;
+});
 `;
