@@ -189,6 +189,20 @@ function barcodeCandidates(code: string): string[] {
     return [...candidates];
 }
 
+function matchesCountItem(query: string) {
+    const db = getSql();
+    const words = foldText(query).split(/\s+/).filter(Boolean);
+    return db`
+        NOT EXISTS (
+            SELECT 1 FROM unnest(${words}::text[]) AS w(word)
+            WHERE strpos(lower(translate(
+                concat_ws(' ', p.name, p.description, p.brand, p.stock_code, p.barcode),
+                ${FOLD_FROM}::text, ${FOLD_TO}::text
+            )), w.word) = 0
+        )
+    `;
+}
+
 /** Kamera yalnız tam kodları arar. Elle aramada tam eşleşmeler önce gelir.
  * Stok ve fiyatlar arama sonuçlarına dahil edilmez. */
 async function queryCountItems(raw: string, exactOnly: boolean, offset: number): Promise<CountSearchResult> {
@@ -198,17 +212,8 @@ async function queryCountItems(raw: string, exactOnly: boolean, offset: number):
         const code = String(raw ?? '').trim();
         if (!code || code.length > MAX_CODE_LENGTH) return { success: true, ...empty };
         await ensureStockCountsSchema();
-        const words = foldText(code).split(/\s+/).filter(Boolean);
         const db = getSql();
-        const partial = exactOnly ? db`FALSE` : db`
-            NOT EXISTS (
-                SELECT 1 FROM unnest(${words}::text[]) AS w(word)
-                WHERE strpos(lower(translate(
-                    concat_ws(' ', p.name, p.description, p.brand, p.stock_code, p.barcode),
-                    ${FOLD_FROM}::text, ${FOLD_TO}::text
-                )), w.word) = 0
-            )
-        `;
+        const partial = exactOnly ? db`FALSE` : matchesCountItem(code);
         const rows = await db`
             SELECT i.id, i.name, i.description, i.barcode, i.stock_code, i.brand, i.exact_match,
                    CASE WHEN length(i.image) <= 60000 THEN i.image ELSE '' END AS image, tc.*
@@ -451,6 +456,31 @@ function pageOffset(offset: number) {
 
 function searchTerm(query: string) {
     return foldText(String(query ?? '').trim().slice(0, MAX_CODE_LENGTH));
+}
+
+/** Aynı kodu taşıyan ürünler ayrı sayılır. Tarihten ve sayılan adetten bağımsız olarak tüm geçmişi kontrol et. */
+export async function getUncountedItems(query = '', offset = 0): Promise<CountPage<CountItem> & { total: number }> {
+    try {
+        await requireSession();
+        await ensureStockCountsSchema();
+        const db = getSql();
+        const term = String(query ?? '').trim().slice(0, MAX_CODE_LENGTH);
+        const start = pageOffset(offset);
+        const rows = await db`
+            SELECT p.id, p.name, p.description, p.brand, p.stock_code, p.barcode,
+                   CASE WHEN length(p.image) <= 60000 THEN p.image ELSE '' END AS image,
+                   COUNT(*) OVER ()::int AS total
+            FROM items p
+            WHERE NOT EXISTS (SELECT 1 FROM stock_counts sc WHERE sc.item_id = p.id)
+              AND ${term ? matchesCountItem(term) : db`TRUE`}
+            ORDER BY lower(translate(p.name, ${FOLD_FROM}, ${FOLD_TO})), p.id
+            LIMIT ${MAX_SEARCH_RESULTS} OFFSET ${start}
+        `;
+        const total = Number(rows[0]?.total ?? 0);
+        return { success: true, entries: rows.map(mapCountItem), total, hasMore: start + rows.length < total };
+    } catch (error) {
+        return { success: false, entries: [], total: 0, hasMore: false, error: safeActionError(error) };
+    }
 }
 
 export async function getProductCounts(query = '', offset = 0): Promise<CountPage<StockCountReportEntry>> {

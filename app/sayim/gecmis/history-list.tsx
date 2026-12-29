@@ -1,15 +1,16 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Loader2, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import type { StockCountDay, StockCountReportEntry, StockSyncRecord } from '@/types';
+import type { CountItem, StockCountDay, StockCountReportEntry, StockSyncRecord } from '@/types';
 
 interface HistoryViews {
   gunler: StockCountDay;
   gun: StockCountReportEntry;
   urunler: StockCountReportEntry;
+  sayilmayanlar: CountItem;
   esitlemeler: StockSyncRecord;
 }
 
@@ -22,6 +23,7 @@ interface Rows<T> {
   error?: string;
   entries: T[];
   hasMore?: boolean;
+  total?: number;
 }
 
 export function HistoryRows({ children, empty }: { children: React.ReactNode[]; empty: string }) {
@@ -32,10 +34,11 @@ export function HistoryRows({ children, empty }: { children: React.ReactNode[]; 
   );
 }
 
-export function useHistoryList<V extends keyof HistoryViews>(view: V, day?: string) {
+export function useHistoryList<V extends keyof HistoryViews>(view: V, day?: string, enabled = true) {
   type T = HistoryViews[V];
   const localSearch = view === 'gunler' || view === 'gun';
-  const placeholder = view === 'gunler' ? 'Tarih veya gün ara' : 'Ürün adı, barkod veya stok kodu ara';
+  const placeholder = view === 'gunler' ? 'Tarih veya gün ara'
+    : view === 'sayilmayanlar' ? 'Ad, açıklama, marka veya kod ara' : 'Ürün adı, barkod veya stok kodu ara';
   const [query, setQuery] = useState('');
   const [request, setRequest] = useState({ term: '', offsets: [0] });
   const [result, setResult] = useState<(Rows<T> & { request: typeof request }) | null>(null);
@@ -45,6 +48,7 @@ export function useHistoryList<V extends keyof HistoryViews>(view: V, day?: stri
   const entries = page?.entries ?? [];
 
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     const { signal } = controller;
     const timer = setTimeout(async () => {
@@ -64,13 +68,13 @@ export function useHistoryList<V extends keyof HistoryViews>(view: V, day?: stri
       clearTimeout(timer);
       controller.abort();
     };
-  }, [view, day, request, term, offset]);
+  }, [enabled, view, day, request, term, offset]);
 
   const reload = () => setRequest({ ...request });
-  const refreshAfterRemoval = () => {
+  const refreshAfterRemoval = useCallback(() => {
     if (offset > 0 && entries.length === 1) setRequest({ term, offsets: offsets.slice(0, -1) });
-    else reload();
-  };
+    else setRequest((current) => ({ ...current }));
+  }, [offset, entries.length, term, offsets]);
   const search = (
     <div className="relative">
       <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-zinc-500" />
@@ -109,5 +113,5 @@ export function useHistoryList<V extends keyof HistoryViews>(view: V, day?: stri
   function updateRows(change: (rows: T[]) => T[]) {
     setResult((current) => current?.request === request ? { ...current, entries: change(current.entries) } : current);
   }
-  return { entries, query, search, status, pagination, reload, refreshAfterRemoval, updateRows };
+  return { entries, total: page?.total, query, search, status, pagination, reload, refreshAfterRemoval, updateRows };
 }

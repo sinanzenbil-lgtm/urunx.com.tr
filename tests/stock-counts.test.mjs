@@ -430,3 +430,41 @@ test('Ortak stok kodunda tüm seçenekler listelenir, kısmi eşleşmeler tam ko
   assert.equal((await counts.findCountItems('T-889', first.items.length)).items.length, 4);
   assert.deepEqual((await counts.searchCountItems('T-889 beden 39')).items.map((item) => item.id), ['variant-39']);
 });
+
+test('Sayılmayanlar tüm geçmişe bakar, sıfır ve eski sayımları dışlar, aynı kodlu ürünleri ayırır', async () => {
+  await db`INSERT INTO items(id, name, brand, stock_code, barcode, description, quantity)
+           SELECT 'unc-' || n, 'Deneme', 'Örnek', 'ORTAK-554', 'barkod-' || n, 'Çizgili mavi', 0
+           FROM generate_series(1, 4) n`;
+  await db`INSERT INTO stock_counts(id, count_day, item_id, quantity, created_at)
+           VALUES ('very-old', '2020-01-01', 'unc-1', 42, '2020-01-01'),
+                  ('no-id', '2020-01-01', NULL, 5, '2020-01-01')`;
+  const zero = await counts.saveStockCount({ itemId: 'unc-2', quantity: 0 });
+  assert.ok(zero.success);
+  const { GET } = jiti('../app/api/sayim/gecmis/route.ts');
+  const response = await GET(new Request('http://localhost/api/sayim/gecmis?view=sayilmayanlar&q=ortak-554'));
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('cache-control'), /no-store/);
+  const list = await response.json();
+  assert.equal(list.total, 2);
+  assert.deepEqual(list.entries.map(item => item.id), ['unc-3','unc-4']);
+  assert.ok(list.entries.every(item => !('quantity' in item) && !('sellPrice' in item) && !item.recentCount));
+  assert.equal((await counts.getUncountedItems('cizgili ornek barkod-4')).entries[0].id, 'unc-4');
+  assert.ok((await counts.saveStockCount({ itemId: 'unc-3', quantity: 7 })).success);
+  assert.equal((await counts.getUncountedItems('ortak-554')).total, 1);
+  assert.equal(await stock('unc-3'), 0);
+  assert.ok((await counts.saveStockCount({ itemId: 'unc-4', quantity: 0 })).success);
+  assert.equal((await counts.getUncountedItems('ortak-554')).total, 0);
+});
+
+test('Sayılmayanlar listesi kodu olmayanları da kapsar ve sayfalar arasında ürün atlamaz', async () => {
+  await db`INSERT INTO items(id, name) SELECT 'unc-page-' || n, 'Kodsuz Test 908' FROM generate_series(1, 61) n`;
+  const first = await counts.getUncountedItems('Kodsuz Test 908');
+  const second = await counts.getUncountedItems('Kodsuz Test 908', first.entries.length);
+  assert.equal(first.total, 61);
+  assert.equal(second.total, 61);
+  assert.ok(first.hasMore);
+  assert.equal(second.hasMore, false);
+  assert.equal(new Set([...first.entries, ...second.entries].map(item => item.id)).size, 61);
+  const [expected] = await db`SELECT count(*)::int AS n FROM items i LEFT JOIN stock_counts s ON s.item_id=i.id WHERE s.id IS NULL`;
+  assert.equal((await counts.getUncountedItems()).total, expected.n);
+});

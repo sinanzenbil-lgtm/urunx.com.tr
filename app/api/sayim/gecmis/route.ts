@@ -1,4 +1,4 @@
-import { getProductCounts, getStockCountDays, getStockCountReport, getStockSyncHistory } from '@/lib/stock-counts';
+import { getProductCounts, getStockCountDays, getStockCountReport, getStockSyncHistory, getUncountedItems } from '@/lib/stock-counts';
 
 const headers = { 'Cache-Control': 'private, no-store' };
 
@@ -27,6 +27,9 @@ export async function GET(request: Request) {
       break;
     case 'urunler':
       result = await getProductCounts(query, offset);
+      break;
+    case 'sayilmayanlar':
+      result = await getUncountedItems(query, offset);
       break;
     case 'esitlemeler':
       result = await getStockSyncHistory(query, offset);

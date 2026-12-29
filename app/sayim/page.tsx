@@ -12,11 +12,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import Link from 'next/link';
-import { AlertTriangle, Check, Delete, History, Loader2, X } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, ClipboardList, Delete, History, Loader2, RefreshCw, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { vibrateIfAllowed } from '@/components/barcode-scanner';
 import { Button } from '@/components/ui/button';
 import { CountSearch, ItemSummary } from './count-search';
+import { HistoryRows, useHistoryList } from './gecmis/history-list';
 import { cn } from '@/lib/utils';
 import * as countActions from '@/lib/stock-counts';
 import { formatCountDay, formatCountNumber, formatCountTime } from '@/lib/stock-count-format';
@@ -100,6 +101,9 @@ function KeypadButton({ className, ...props }: React.ButtonHTMLAttributes<HTMLBu
 }
 
 export default function SayimPage() {
+  const [showUncounted, setShowUncounted] = useState(false);
+  const uncounted = useHistoryList('sayilmayanlar', undefined, showUncounted);
+  const { refreshAfterRemoval } = uncounted;
   const [selected, setSelected] = useState<CountItem | null>(null);
   const [step, setStep] = useState<CountStep>('new');
   const [quantity, setQuantity] = useState('');
@@ -183,6 +187,7 @@ export default function SayimPage() {
       });
       const entry = res.entry;
       if (res.alreadyCounted) {
+        if (showUncounted) refreshAfterRemoval();
         openItem({ ...selected, recentCount: res.alreadyCounted });
         setSaveError('Son sayım değişti. İşleminiz kaydedilmedi. Güncel sayımı kontrol edip yeniden seçim yapın.');
         return;
@@ -202,13 +207,14 @@ export default function SayimPage() {
         const entries = current.day === day ? current.entries : [];
         return { day, entries: [entry, ...entries.filter((row) => row.id !== entry.id)] };
       });
+      if (showUncounted && !previous) refreshAfterRemoval();
       closeSheet();
     } catch {
       setSaveError('Bağlantı kesildi. Tekrar denemeden önce geçmiş sayımları kontrol edin.');
     } finally {
       setSaving(false);
     }
-  }, [selected, canSubmit, step, quantity, closeSheet, openItem]);
+  }, [selected, canSubmit, step, quantity, closeSheet, openItem, showUncounted, refreshAfterRemoval]);
 
   // Klavyesi olan cihazlarda tuş takımı klavyeden de kullanılabilir
   useEffect(() => {
@@ -252,7 +258,65 @@ export default function SayimPage() {
         </Link>
       </div>
 
-      <CountSearch paused={sheetOpen} onSelect={openItem} />
+      <button
+        type="button"
+        aria-expanded={showUncounted}
+        aria-controls="uncounted-products"
+        onClick={() => {
+          toast.dismiss();
+          if (!showUncounted) uncounted.reload();
+          setShowUncounted(!showUncounted);
+        }}
+        className="flex min-h-12 w-full items-center gap-2 rounded-xl border border-violet-400/30 bg-violet-500/10 px-3 py-2 text-left text-sm font-semibold text-violet-200 hover:bg-violet-500/20"
+      >
+        <ClipboardList className="size-5 shrink-0" />
+        Sayılmayanların listesi
+        <ChevronDown className={cn('ml-auto size-4 transition-transform', showUncounted && 'rotate-180')} />
+      </button>
+
+      {showUncounted ? (
+        <section id="uncounted-products" aria-label="Sayılmayan ürünler" className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-sm text-zinc-400">Hiç sayım kaydı olmayan ürünler</p>
+            <Button type="button" variant="outline" size="icon" aria-label="Listeyi yenile" onClick={uncounted.reload}>
+              <RefreshCw className="size-4" />
+            </Button>
+          </div>
+          {uncounted.search}
+          {uncounted.status || (
+            <>
+              {uncounted.entries.length > 0 && (
+                <p role="status" className="text-xs text-zinc-400">
+                  <strong className="text-white">{formatCountNumber(uncounted.total ?? 0)} ürün</strong>
+                  {' · '}Saymak için ürünü seçin.
+                </p>
+              )}
+              <div className="max-h-[52dvh] overflow-y-auto rounded-xl">
+                <HistoryRows empty={uncounted.query.trim() ? 'Aramayla eşleşen ürün yok.' : 'Sayılmamış ürün kalmadı.'}>
+                  {uncounted.entries.map((item) => (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        className="flex w-full items-center gap-2 p-3 text-left hover:bg-zinc-900 focus-visible:bg-zinc-900"
+                        onClick={() => { toast.dismiss(); openItem(item); }}
+                      >
+                        <div className="min-w-0 flex-1"><ItemSummary item={item} compact /></div>
+                        <ChevronRight className="size-4 shrink-0 text-zinc-500" />
+                      </button>
+                    </li>
+                  ))}
+                </HistoryRows>
+              </div>
+              {uncounted.pagination}
+            </>
+          )}
+          <Button type="button" variant="outline" className="h-11 w-full" onClick={() => setShowUncounted(false)}>
+            Barkod okumaya dön
+          </Button>
+        </section>
+      ) : (
+        <CountSearch paused={sheetOpen} onSelect={openItem} />
+      )}
 
       <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
         <div className="flex items-center justify-between gap-3">
