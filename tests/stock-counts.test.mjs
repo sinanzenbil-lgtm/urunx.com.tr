@@ -567,3 +567,70 @@ test('Toplu onayda değişmiş stok, oynanmış değer veya geçmiş yazma hatas
   assert.equal(await stock('atomic-b'),2);
   assert.equal((await counts.getStockSyncHistory('atomic-')).entries.length,2);
 });
+
+test('Sayım farkı eşitleme anını ve alış fiyatını korur, geri alınan işlemi dışlar', async () => {
+  await db`INSERT INTO members(id,username,password_hash) VALUES ('test','rapor','test')`;
+  const day='2024-07-12';
+  await batchEntry(day,'fark-001',15);
+  await batchEntry(day,'fark-002',6);
+  await db`UPDATE items SET buy_price=12.75 WHERE id LIKE 'fark-%'`;
+  await move('fark-001','IN',3);
+  await move('fark-001','OUT',1);
+  const single = await counts.applyStockSync((await counts.previewStockSync('fark-001')).preview);
+  assert.ok(single.success);
+  assert.ok(!('unitCost' in single.record));
+  const { plan } = await counts.previewDailySync(day);
+  assert.equal((await counts.applyDailySync(day,plan.ready,'all')).applied,1);
+  await db`UPDATE items SET buy_price=20 WHERE id LIKE 'fark-%'`;
+  await move('fark-001','OUT',3);
+  const { GET }=jiti('../app/api/sayim/gecmis/route.ts');
+  const read=(params='')=>GET(new Request('http://localhost/api/sayim/gecmis?view=farklar&q=fark-&'+params));
+  const response=await read('order=largest&basis=count&from='+day+'&to='+day);
+  assert.equal(response.status,200);
+  assert.match(response.headers.get('cache-control'),/no-store/);
+  const {entries,summary}=await response.json();
+  assert.deepEqual(entries.map(r=>[r.before,r.after,r.amount]),[[12,17,63.75],[10,6,-51]]);
+  assert.equal(entries[0].quantity,15);
+  assert.deepEqual(summary,{count:2,products:2,plusCount:1,minusCount:1,plus:5,minus:-4,net:1,
+    cost:{plus:63.75,minus:-51,net:12.75,estimated:0,missing:0}});
+  assert.equal((await (await read('direction=minus')).json()).summary.net,-4);
+  assert.equal((await read('from=2023-01-01&to=2022-01-01')).status,400);
+  assert.equal((await (await read('basis=count&to=2024-07-11')).json()).summary.count,0);
+  assert.ok((await counts.undoStockSync((await counts.previewUndoStockSync(single.record.id)).preview)).success);
+  assert.equal((await counts.getCountDifferences('fark-')).summary.count,1);
+  await db`UPDATE stock_reconciliations SET details=details-'unitCost' WHERE item_id='fark-002'`;
+  const old=await counts.getCountDifferences('fark-');
+  assert.equal(old.summary.cost.estimated,1);
+  assert.equal(old.entries[0].amount,-80);
+  await db`UPDATE items SET buy_price=0 WHERE id='fark-002'`;
+  const missing=await counts.getCountDifferences('fark-');
+  assert.equal(missing.summary.cost.missing,1);
+  assert.equal(missing.summary.cost.net,null);
+  assert.equal(await stock('fark-002'),6);
+});
+
+test('Farklar tüm sayfaları toplar, Türkiye saatini ve rapor yetkisini kullanır',async()=>{
+  await db`INSERT INTO members(id,username,password_hash) VALUES ('test','rapor','test') ON CONFLICT (id) DO NOTHING`;
+  await db`INSERT INTO stock_reconciliations (id,count_id,item_id,synced_at,synced_by,details)
+    SELECT 'diff'||n,'diff'||n,'prod'||(n%2),'2025-10-30 21:05:00+00','Örnek Şube',
+           jsonb_build_object('name','İĞNE özel','before',2,'after',3,'unitCost',3.25,'day','2025-10-01')
+    FROM generate_series(1,63) n`;
+  const read=(offset=0)=>counts.getCountDifferences('igne ozel',offset,{from:'2025-10-31',to:'2025-10-31'});
+  const first=await read();
+  assert.equal(first.summary.count,63);
+  assert.equal(first.summary.products,2);
+  assert.equal(first.summary.cost.net,204.75);
+  assert.equal(first.hasMore,true);
+  const second=await read(first.entries.length);
+  assert.equal(second.summary.net,63);
+  assert.equal(second.hasMore,false);
+  assert.equal(new Set([...first.entries,...second.entries].map(r=>r.id)).size,63);
+  await db`UPDATE members SET menu_routes='["sayim"]' WHERE id='test'`;
+  const limited=await read();
+  assert.equal(limited.summary.cost,null);
+  assert.ok(limited.entries.every(r=>r.unitCost===null && r.amount===null));
+  assert.ok((await counts.getStockSyncHistory('igne ozel')).entries.every(r=>!('unitCost' in r)));
+  await db`UPDATE members SET menu_routes='["raporlar"]' WHERE id='test'`;
+  assert.equal((await read()).error,'unauthorized');
+  await db`UPDATE members SET menu_routes='[]' WHERE id='test'`;
+});

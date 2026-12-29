@@ -329,6 +329,37 @@ export interface StockSyncRecord extends StockSyncPreview {
     syncedBy: string;
 }
 
+export interface CountDifference extends StockSyncRecord {
+    unitCost: number | null;
+    amount: number | null;
+    estimated: boolean;
+}
+
+export interface DifferenceFilters {
+    from?: string;
+    to?: string;
+    basis?: string;
+    direction?: string;
+    order?: string;
+}
+
+export interface DifferenceSummary {
+    count: number;
+    products: number;
+    plusCount: number;
+    minusCount: number;
+    plus: number;
+    minus: number;
+    net: number;
+    cost: {
+        plus: number | null;
+        minus: number | null;
+        net: number | null;
+        missing: number;
+        estimated: number;
+    } | null;
+}
+
 export interface UndoSyncPreview {
     id: string;
     itemId: string;

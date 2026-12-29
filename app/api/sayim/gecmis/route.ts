@@ -1,4 +1,4 @@
-import { getProductCounts, getStockCountDays, getStockCountReport, getStockSyncHistory, getUncountedItems } from '@/lib/stock-counts';
+import { getCountDifferences, getProductCounts, getStockCountDays, getStockCountReport, getStockSyncHistory, getUncountedItems } from '@/lib/stock-counts';
 
 const headers = { 'Cache-Control': 'private, no-store' };
 
@@ -31,6 +31,18 @@ export async function GET(request: Request) {
     case 'sayilmayanlar':
       result = await getUncountedItems(query, offset);
       break;
+    case 'farklar': {
+      const from = params.get('from') || '';
+      const to = params.get('to') || '';
+      if ([from, to].some((d) => d && !/^\d{4}-\d{2}-\d{2}$/.test(d)) || (from && to && from > to)) {
+        return failure(400, 'Geçersiz tarih aralığı.');
+      }
+      result = await getCountDifferences(query, offset, {
+        from, to, basis: params.get('basis') || 'sync',
+        direction: params.get('direction') || 'all', order: params.get('order') || 'latest',
+      });
+      break;
+    }
     case 'esitlemeler':
       result = await getStockSyncHistory(query, offset);
       break;

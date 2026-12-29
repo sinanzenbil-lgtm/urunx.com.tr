@@ -3,11 +3,12 @@
 /** Sayım kaydı stoğu değiştirmez. Stok düzeltmesi ayrı bir önizleme ve onay gerektirir. */
 import { randomUUID } from 'node:crypto';
 import { getSql, sql } from './db';
+import { effectiveMenuRoutes } from './route-access';
 import { requireSession } from './session';
 import { STOCK_RECONCILIATION_SCHEMA } from './stock-reconciliation-schema';
 import type {
     CountItem, CountSearchResult, RecentCount, StockCountDay, StockCountEntry, StockCountReportEntry,
-    DailySyncPreview, StockSyncPreview, StockSyncRecord, UndoSyncPreview,
+    CountDifference, DifferenceFilters, DifferenceSummary, DailySyncPreview, StockSyncPreview, StockSyncRecord, UndoSyncPreview,
 } from '@/types';
 
 type Row = Record<string, unknown>;
@@ -638,8 +639,11 @@ export async function previewStockSync(
 }
 
 function mapSyncRecord(row: Row): StockSyncRecord {
+    // Maliyet yalnızca rapor yetkisi olanlara, farklar sorgusundan döner.
+    const details = { ...(row.details as StockSyncPreview & { unitCost?: number }) };
+    delete details.unitCost;
     return {
-        ...(row.details as StockSyncPreview),
+        ...details,
         id: String(row.id),
         syncedAt: toIso(row.synced_at),
         syncedBy: String(row.synced_by),
@@ -668,7 +672,7 @@ export async function applyStockSync(
                     FROM verified v
                     WHERE i.id = v.item_id AND v.preview->>'blockedReason' IS NULL
                       AND v.preview = ${JSON.stringify(preview)}::jsonb
-                    RETURNING v.id, v.item_id, v.preview
+                    RETURNING v.id, v.item_id, v.preview || jsonb_build_object('unitCost', i.buy_price) AS preview
                 )
                 INSERT INTO stock_reconciliations (id, count_id, item_id, synced_by, details)
                 SELECT ${randomUUID()}, id, item_id, ${session.username}, preview FROM changed
@@ -743,7 +747,7 @@ export async function applyDailySync(day: string, selected: StockSyncPreview[], 
                     WHERE i.id = v.item_id
                       AND (SELECT count(*) FROM verified) = ${selected.length}
                       AND (${mode !== 'all'}::boolean OR (SELECT count(*) FROM ready) = ${selected.length})
-                    RETURNING v.id, v.item_id, v.preview
+                    RETURNING v.id, v.item_id, v.preview || jsonb_build_object('unitCost', i.buy_price) AS preview
                 ), recorded AS (
                     INSERT INTO stock_reconciliations (id, count_id, item_id, synced_by, details)
                     SELECT gen_random_uuid()::text, id, item_id, ${session.username}, preview FROM changed
@@ -775,6 +779,73 @@ export async function getStockSyncHistory(query = '', offset = 0): Promise<Count
             LIMIT ${PAGE_SIZE + 1} OFFSET ${pageOffset(offset)}
         `;
         return { success: true, entries: rows.slice(0, PAGE_SIZE).map(mapSyncRecord), hasMore: rows.length > PAGE_SIZE };
+    } catch (error) {
+        return { success: false, entries: [], hasMore: false, error: safeActionError(error) };
+    }
+}
+
+/** Her etkin eşitleme tek satırdır. Sonraki sayımlar ve stok hareketleri raporu değiştirmez. */
+export async function getCountDifferences(query = '', offset = 0, filters: DifferenceFilters = {}):
+    Promise<CountPage<CountDifference> & { summary?: DifferenceSummary }> {
+    try {
+        const session = await requireSession();
+        const db = getSql();
+        const [member] = await db`SELECT menu_routes FROM members WHERE id = ${session.userId}`;
+        if (!member || !Array.isArray(member.menu_routes)) throw new Error('unauthorized');
+        const routes = effectiveMenuRoutes({ companyName: '', menuRoutes: member.menu_routes });
+        if (!routes.includes('sayim')) throw new Error('unauthorized');
+        const showCost = routes.includes('raporlar');
+        const { from = '', to = '', basis, direction, order } = filters;
+        if ((from && !DAY_PATTERN.test(from)) || (to && !DAY_PATTERN.test(to)) || (from && to && from > to)) {
+            throw new Error('Geçersiz tarih aralığı.');
+        }
+        await ensureStockCountsSchema();
+        const [row] = await db`
+            WITH history AS (
+                SELECT r.id, r.item_id, r.synced_at, r.synced_by, r.details - 'unitCost' AS details,
+                       (r.details->>'before')::bigint AS old_qty, (r.details->>'after')::bigint AS new_qty,
+                       CASE WHEN ${basis === 'count'}::boolean THEN r.details->>'day'
+                            ELSE to_char(r.synced_at AT TIME ZONE 'Europe/Istanbul', 'YYYY-MM-DD') END AS report_day,
+                       CASE WHEN ${showCost}::boolean THEN
+                           CASE WHEN r.details ? 'unitCost' THEN (r.details->>'unitCost')::numeric ELSE i.buy_price END
+                       END AS price,
+                       NOT (r.details ? 'unitCost') AS legacy
+                FROM stock_reconciliations r LEFT JOIN items i ON i.id = r.item_id
+                WHERE r.details->'undo' IS NULL
+                  AND strpos(lower(translate(concat_ws(' ', r.details->>'name', r.details->>'stockCode',
+                        r.details->>'barcode', r.synced_by), ${FOLD_FROM}, ${FOLD_TO})), ${searchTerm(query)}) > 0
+            ), filtered AS (
+                SELECT *, new_qty - old_qty AS delta,
+                       CASE WHEN price > 0 THEN round((new_qty - old_qty) * price, 2) END AS amount
+                FROM history
+                WHERE report_day BETWEEN ${from || '0000-01-01'} AND ${to || '9999-12-31'}
+                  AND ${direction === 'plus' ? db`new_qty > old_qty` : direction === 'minus' ? db`new_qty < old_qty` : db`TRUE`}
+            ), page AS (
+                SELECT *, row_number() OVER (ORDER BY
+                    CASE WHEN ${order === 'largest'}::boolean THEN abs(delta) END DESC, synced_at DESC, id DESC
+                ) AS pos FROM filtered ORDER BY pos LIMIT ${PAGE_SIZE} OFFSET ${pageOffset(offset)}
+            )
+            SELECT jsonb_build_object(
+                'count', count(*), 'products', count(DISTINCT item_id),
+                'plusCount', count(*) FILTER (WHERE delta > 0), 'minusCount', count(*) FILTER (WHERE delta < 0),
+                'plus', coalesce(sum(delta) FILTER (WHERE delta > 0),0),
+                'minus', coalesce(sum(delta) FILTER (WHERE delta < 0),0),
+                'net', coalesce(sum(delta),0),
+                'cost', CASE WHEN ${showCost}::boolean THEN jsonb_build_object(
+                    'plus', sum(amount) FILTER (WHERE delta > 0), 'minus', sum(amount) FILTER (WHERE delta < 0),
+                    'net', sum(amount), 'missing', count(*) FILTER (WHERE amount IS NULL),
+                    'estimated', count(*) FILTER (WHERE legacy AND amount IS NOT NULL)
+                ) END
+            ) AS summary,
+            (SELECT jsonb_agg(details || jsonb_build_object(
+                'id', id, 'syncedAt', synced_at, 'syncedBy', synced_by,
+                'unitCost', CASE WHEN amount IS NOT NULL THEN price END, 'amount', amount,
+                'estimated', legacy AND amount IS NOT NULL
+            ) ORDER BY pos) FROM page) AS entries
+            FROM filtered
+        `;
+        const entries = row.entries ?? [];
+        return { success: true, entries, summary: row.summary, hasMore: pageOffset(offset) + entries.length < row.summary.count };
     } catch (error) {
         return { success: false, entries: [], hasMore: false, error: safeActionError(error) };
     }
