@@ -7,7 +7,7 @@ import { requireSession } from './session';
 import { STOCK_RECONCILIATION_SCHEMA } from './stock-reconciliation-schema';
 import type {
     CountItem, CountSearchResult, RecentCount, StockCountDay, StockCountEntry, StockCountReportEntry,
-    StockSyncPreview, StockSyncRecord, UndoSyncPreview,
+    DailySyncPreview, StockSyncPreview, StockSyncRecord, UndoSyncPreview,
 } from '@/types';
 
 type Row = Record<string, unknown>;
@@ -355,21 +355,25 @@ export async function getStockCountDays(): Promise<{ success: boolean; days: Sto
         await requireSession();
         await ensureStockCountsSchema();
         const rows = (await sql`
-            SELECT dates.day AS count_day,
+            SELECT activity_day AS count_day,
+                   COUNT(*) FILTER (WHERE state = 'ready')::int AS pending_count,
+                   COUNT(*) FILTER (WHERE state = 'blocked')::int AS skipped_count,
                    COUNT(*)::int AS entry_count,
-                   COUNT(*) FILTER (WHERE jsonb_array_length(sc.additions) > 0)::int AS merged_count,
+                   COUNT(*) FILTER (WHERE jsonb_array_length(additions) > 0)::int AS merged_count,
                    COUNT(DISTINCT COALESCE(item_id, barcode, item_name))::int AS product_count,
                    COALESCE(SUM(quantity), 0) AS total_quantity,
-                   MAX(dates.last_at) AS last_at
-            FROM stock_counts sc ${countDates()}
-            GROUP BY dates.day
-            ORDER BY dates.day DESC
+                   MAX(last_at) AS last_at
+            FROM (${syncFacts({})}) plan
+            GROUP BY activity_day
+            ORDER BY activity_day DESC
             LIMIT 1000
         `) as Row[];
         return {
             success: true,
             days: rows.map((row) => ({
                 day: String(row.count_day),
+                pendingCount: Number(row.pending_count) || 0,
+                skippedCount: Number(row.skipped_count) || 0,
                 entryCount: Number(row.entry_count) || 0,
                 mergedCount: Number(row.merged_count) || 0,
                 productCount: Number(row.product_count) || 0,
@@ -543,15 +547,23 @@ export async function removeStockCount(entryId: string, revision: string): Promi
  * Önceki eşitlemeler yalnızca mevcut stoğu doğrulamak içindir. Hedefe yeniden
  * eklenmezler. Açıklanamayan bir fark (ör. elle stok değişikliği) varsa dur.
  */
-function syncFacts(entryId: string) {
+function syncFacts(scope: string | { day?: string }) {
     const db = getSql();
+    // Tekil eşitleme yalnız seçilen kaydı inceler. Toplu işlemde aynı ürüne bir kez dokunulur.
+    const single = typeof scope === 'string';
+    const filter = single ? db`sc.id = ${scope} AND sc.created_at IS NOT NULL
+        AND sc.stock_at_count IS NOT NULL AND i.quantity IS NOT NULL`
+        : scope.day ? db`dates.day = ${scope.day}` : db`TRUE`;
     return db`
         WITH facts AS (
             SELECT sc.*, sc.xmin::text || ':' || i.xmin::text AS revision,
                    i.quantity AS current_stock, m.*, r.*,
+                   dates.day AS activity_day, dates.last_at,
+                   ROW_NUMBER() OVER (PARTITION BY dates.day, sc.item_id ORDER BY sc.created_at DESC, sc.id DESC) AS priority,
                    sc.quantity + m.incoming - m.outgoing AS target_stock
             FROM stock_counts sc
-            JOIN items i ON i.id = sc.item_id
+            ${single ? db`CROSS JOIN LATERAL (SELECT sc.count_day AS day, sc.created_at AS last_at) dates` : countDates()}
+            LEFT JOIN items i ON i.id = sc.item_id
             CROSS JOIN LATERAL (
                 SELECT COUNT(*) AS movements,
                        COALESCE(SUM(t.quantity) FILTER (WHERE t.type = 'IN'), 0) AS incoming,
@@ -568,15 +580,34 @@ function syncFacts(entryId: string) {
                            WHEN h.synced_at < sc.created_at AND (h.details->'undo'->>'at')::timestamptz >= sc.created_at
                                THEN (h.details->>'before')::bigint - (h.details->>'after')::bigint
                        END), 0) AS adjustments,
+                       BOOL_OR(h.count_id = sc.id AND h.details->'undo' IS NULL) AS already_synced,
                        BOOL_OR(h.details->'undo' IS NULL AND h.count_id <> sc.id
                                AND (h.details->>'countedAt')::timestamptz > sc.created_at) AS newer_synced
                 FROM stock_reconciliations h
                 WHERE h.item_id = sc.item_id
             ) r
-            WHERE sc.id = ${entryId}
-              AND sc.created_at IS NOT NULL AND sc.stock_at_count IS NOT NULL AND i.quantity IS NOT NULL
+            WHERE ${filter}
+        ), checked AS (
+            SELECT facts.*, CASE
+                     WHEN newer_synced THEN 'Daha yeni bir sayım eşitlenmiş. Bu eski sayımla stok değiştirilemez.'
+                     WHEN already_synced THEN 'Bu sayım daha önce eşitlendi. Yeniden eşitlemek için önce Eşitlemeler bölümünden işlemi geri alın.'
+                     WHEN current_stock IS NULL THEN 'Ürün veya güncel stok bulunamadı.'
+                     WHEN created_at IS NULL OR stock_at_count IS NULL THEN 'Sayım anındaki stok bilgisi eksik.'
+                     WHEN priority > 1 THEN 'Bu ürünün aynı gün içinde daha yeni bir sayımı var.'
+                     WHEN invalid_movement OR quantity NOT BETWEEN 0 AND ${MAX_QUANTITY}
+                         THEN 'Sayım adedi veya stok hareketi geçersiz.'
+                     WHEN current_stock <> stock_at_count + incoming - outgoing + adjustments
+                         THEN 'Güncel stok ile kayıtlı hareketler uyuşmuyor. Stoğu değiştirmeden önce hareketleri kontrol edin.'
+                     WHEN target_stock < 0 THEN 'Eşitleme stoğu eksiye düşüreceği için uygulanamaz.'
+                     WHEN target_stock > 2147483647 THEN 'Hesaplanan stok kayıt sınırını aşıyor.'
+                   END AS reason
+            FROM facts
         )
-        SELECT id, item_id, target_stock,
+        SELECT id, item_id, target_stock, activity_day, last_at, additions, barcode, item_name, quantity,
+               CASE WHEN already_synced THEN 'synced'
+                    WHEN reason IS NOT NULL THEN 'blocked'
+                    WHEN target_stock = current_stock THEN 'aligned'
+                    ELSE 'ready' END AS state,
                jsonb_build_object(
                    'entryId', id, 'itemId', item_id, 'name', item_name,
                    'barcode', COALESCE(barcode, ''), 'stockCode', COALESCE(stock_code, ''),
@@ -584,18 +615,10 @@ function syncFacts(entryId: string) {
                    'stockAtCount', stock_at_count, 'movementCount', movements,
                    'incoming', incoming, 'outgoing', outgoing, 'before', current_stock,
                    'after', target_stock, 'revision', revision,
-                   'blockedReason', CASE
-                     WHEN newer_synced THEN 'Daha yeni bir sayım eşitlenmiş. Bu eski sayımla stok değiştirilemez.'
-                     WHEN invalid_movement OR quantity NOT BETWEEN 0 AND ${MAX_QUANTITY}
-                         THEN 'Sayım adedi veya stok hareketi geçersiz.'
-                     WHEN current_stock <> stock_at_count + incoming - outgoing + adjustments
-                         THEN 'Güncel stok ile kayıtlı hareketler uyuşmuyor. Stoğu değiştirmeden önce hareketleri kontrol edin.'
-                     WHEN target_stock < 0 THEN 'Eşitleme stoğu eksiye düşüreceği için uygulanamaz.'
-                     WHEN target_stock > 2147483647 THEN 'Hesaplanan stok kayıt sınırını aşıyor.'
-                     WHEN target_stock = current_stock THEN 'Stok zaten bu sayım ve sonraki hareketlerle uyumlu.'
-                   END
+                   'blockedReason', COALESCE(reason, CASE WHEN target_stock = current_stock
+                       THEN 'Stok zaten bu sayım ve sonraki hareketlerle uyumlu.' END)
                ) AS preview
-        FROM facts
+        FROM checked
     `;
 }
 
@@ -657,6 +680,85 @@ export async function applyStockSync(
     } catch (error) {
         console.error('Error reconciling stock:', error);
         return { success: false, error: 'İşlem doğrulanamadı. Tekrar denemeden önce eşitleme geçmişini kontrol edin.' };
+    }
+}
+
+export async function previewDailySync(day: string): Promise<{ success: boolean; plan?: DailySyncPreview; error?: string }> {
+    try {
+        await requireSession();
+        if (!DAY_PATTERN.test(day)) return { success: false, error: 'Geçersiz tarih.' };
+        await ensureStockCountsSchema();
+        const rows = await getSql()`
+            SELECT state, preview FROM (${syncFacts({ day })}) plan
+            ORDER BY lower(translate(item_name, ${FOLD_FROM}, ${FOLD_TO})), id
+        `;
+        const plan: DailySyncPreview = { day, ready: [], skipped: [], synced: 0, aligned: 0 };
+        for (const { state, preview } of rows) {
+            if (state === 'ready') plan.ready.push(preview);
+            else if (state === 'synced') plan.synced++;
+            else if (state === 'aligned') plan.aligned++;
+            else plan.skipped.push({
+                entryId: preview.entryId, name: preview.name, code: preview.stockCode || preview.barcode,
+                reason: preview.blockedReason,
+            });
+        }
+        return { success: true, plan };
+    } catch (error) {
+        console.error('Error previewing daily reconciliation:', error);
+        return { success: false, error: 'Günün stokları kontrol edilemedi. İşlem yapılmadı.' };
+    }
+}
+
+/** Onaydan sonra stokları ve sayımları aynı sırayla kilitle. Tüm seçili önizlemeler
+ * sunucuda yeniden hesaplanan değerlerle uyuşmadan hiçbir stoğu güncelleme. */
+export async function applyDailySync(day: string, selected: StockSyncPreview[], mode: 'all' | 'selected'):
+    Promise<{ success: boolean; applied?: number; error?: string }> {
+    try {
+        const session = await requireSession();
+        if (!DAY_PATTERN.test(day) || !['all', 'selected'].includes(mode) || !Array.isArray(selected)
+            || !selected.length || selected.some((p) => !p?.entryId || !p.itemId || p.blockedReason)) {
+            return { success: false, error: 'Eşitlenecek kayıtları kontrol edin.' };
+        }
+        const itemIds = selected.map((p) => p.itemId);
+        const countIds = selected.map((p) => p.entryId);
+        if (new Set(itemIds).size !== selected.length || new Set(countIds).size !== selected.length) {
+            return { success: false, error: 'Aynı ürün birden fazla kez eşitlenemez.' };
+        }
+        await ensureStockCountsSchema();
+        const db = getSql();
+        const [, , rows] = await db.transaction([
+            db`SELECT id FROM items WHERE id = ANY(${itemIds}::text[]) ORDER BY id FOR UPDATE`,
+            db`SELECT id FROM stock_counts WHERE id = ANY(${countIds}::text[]) ORDER BY id FOR UPDATE`,
+            db`
+                WITH ready AS MATERIALIZED (
+                    SELECT id, item_id, target_stock, preview FROM (${syncFacts({ day })}) plan
+                    WHERE state = 'ready'
+                ), verified AS MATERIALIZED (
+                    SELECT r.* FROM ready r
+                    JOIN jsonb_array_elements(${JSON.stringify(selected)}::jsonb) input(data)
+                      ON r.id = input.data->>'entryId' AND r.preview = input.data
+                ), changed AS (
+                    UPDATE items i SET quantity = v.target_stock, updated_at = clock_timestamp()
+                    FROM verified v
+                    WHERE i.id = v.item_id
+                      AND (SELECT count(*) FROM verified) = ${selected.length}
+                      AND (${mode !== 'all'}::boolean OR (SELECT count(*) FROM ready) = ${selected.length})
+                    RETURNING v.id, v.item_id, v.preview
+                ), recorded AS (
+                    INSERT INTO stock_reconciliations (id, count_id, item_id, synced_by, details)
+                    SELECT gen_random_uuid()::text, id, item_id, ${session.username}, preview FROM changed
+                    RETURNING id
+                )
+                SELECT count(*)::int AS applied FROM recorded
+            `,
+        ]);
+        if (!rows[0]?.applied) {
+            return { success: false, error: 'Stok veya sayım değişti. Hiçbir işlem yapılmadı. Önizlemeyi yenileyin.' };
+        }
+        return { success: true, applied: Number(rows[0].applied) };
+    } catch (error) {
+        console.error('Error applying daily reconciliation:', error);
+        return { success: false, error: 'Sonuç doğrulanamadı. Yeniden denemeden önce eşitleme geçmişini kontrol edin.' };
     }
 }
 

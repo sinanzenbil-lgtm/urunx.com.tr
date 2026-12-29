@@ -315,6 +315,14 @@ export interface StockSyncPreview {
     blockedReason: string | null;
 }
 
+export interface DailySyncPreview {
+    day: string;
+    ready: StockSyncPreview[];
+    skipped: { entryId: string; name: string; code: string; reason: string }[];
+    synced: number;
+    aligned: number;
+}
+
 export interface StockSyncRecord extends StockSyncPreview {
     id: string;
     syncedAt: string;
@@ -336,6 +344,8 @@ export interface UndoSyncPreview {
 
 /** Geçmiş Sayımlar listesindeki bir gün. */
 export interface StockCountDay {
+    pendingCount: number;
+    skippedCount: number;
     mergedCount: number;
     day: string;
     entryCount: number;

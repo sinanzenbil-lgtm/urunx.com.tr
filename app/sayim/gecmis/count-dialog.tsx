@@ -58,7 +58,7 @@ export function CountDialog({ entry, action, close, reload, updateRows }: Dialog
 
   function dismiss() {
     if (busy) return;
-    if (error) reload();
+    if (error || preview?.blockedReason) reload();
     close();
   }
 
@@ -186,7 +186,7 @@ export function CountDialog({ entry, action, close, reload, updateRows }: Dialog
             Geçmiş stok eşitleme işlemleri
           </Link>
         )}
-        <div className="flex gap-2">
+        <div className="sticky -bottom-4 flex gap-2 bg-zinc-950 py-2 sm:-bottom-6">
           <Button variant="outline" disabled={busy} onClick={dismiss} className="h-12 flex-1 border-zinc-700">
             {error ? 'Listeyi yenile' : finished ? 'Tamam' : 'Vazgeç'}
           </Button>

@@ -116,7 +116,7 @@ test('Aynı gün ilk kaydı iki kez gönderme, bağımsız yeni sayım, satır d
   assert.equal(await stock('two'), 95);
 });
 
-test('Sayım sonrası giriş/çıkış, eski onay, çift istek, tekrar eşitleme ve kalıcı geçmiş', async () => {
+test('Sayım sonrası giriş/çıkış, eski onay, çift istek ve bağımsız sayımların eşitleme geçmişi', async () => {
   await fixture('sync');
   await move('sync', 'IN', 2);
   const { entry } = await counts.saveStockCount({ itemId: 'sync', quantity: 100 });
@@ -140,15 +140,17 @@ test('Sayım sonrası giriş/çıkış, eski onay, çift istek, tekrar eşitleme
   assert.equal(await stock('sync'), 105);
   const next = (await counts.previewStockSync(entry.id)).preview;
   assert.equal(next.after, 107);
-  assert.ok((await counts.applyStockSync(next)).success);
+  assert.match(next.blockedReason, /daha önce eşitlendi/);
+  assert.equal((await counts.applyStockSync({ ...next, blockedReason: null })).success, false);
+  assert.equal(await stock('sync'), 105);
   const old = await recent('sync');
   const second = await counts.saveStockCount({ itemId: 'sync', mode: 'new', previous: old, quantity: 88 });
   assert.ok((await counts.applyStockSync((await counts.previewStockSync(second.entry.id)).preview)).success);
   assert.match((await counts.previewStockSync(entry.id)).preview.blockedReason, /Daha yeni/);
   assert.ok((await counts.removeStockCount(entry.id, old.revision)).success);
   const history = (await counts.getStockSyncHistory('sync')).entries;
-  assert.deepEqual(history.map((r) => r.after), [88, 107, 105]);
-  assert.equal(history[2].syncedBy, 'Test');
+  assert.deepEqual(history.map((r) => r.after), [88, 105]);
+  assert.equal(history[1].syncedBy, 'Test');
 });
 
 test('Eksik anlık stok, hareketle açıklanamayan değişiklik, negatif sonuç ve silinmiş ürün', async () => {
@@ -351,7 +353,7 @@ test('Birleşen sayım iki günde aynı kaydı gösterir, düzenleme ve eşitlem
   assert.equal((await counts.applyStockSync(preview)).success, false);
 });
 
-test('Eşitlenen sayıma aynı gün eklenirse sadece eklenen fark stoğa yansır', async () => {
+test('Birleşik sayımın eşitlemesi geri alınmadan tekrar yapılamaz, geri alındığında yeni toplam kullanılır', async () => {
   await fixture('recombine', 50);
   const original = await syncItem('recombine', 40);
   await move('recombine', 'OUT', 3);
@@ -362,13 +364,35 @@ test('Eşitlenen sayıma aynı gün eklenirse sadece eklenen fark stoğa yansır
   const rows = (await counts.getStockCountReport(entry.day)).entries.filter((r) => r.itemId === 'recombine');
   assert.equal(rows.length, 1);
   assert.deepEqual([rows[0].quantity, rows[0].matchedQuantity, rows[0].currentStock], [48, 40, 37]);
-  const { preview } = await counts.previewStockSync(entry.id);
-  assert.equal(preview.after, 45);
-  const { record } = await counts.applyStockSync(preview);
-  assert.equal(await stock('recombine'), 45);
-  assert.ok((await counts.undoStockSync((await counts.previewUndoStockSync(record.id)).preview)).success);
+  const blocked = (await counts.previewStockSync(entry.id)).preview;
+  assert.match(blocked.blockedReason, /daha önce eşitlendi/);
+  assert.equal((await counts.applyStockSync(blocked)).success, false);
   assert.equal(await stock('recombine'), 37);
+  assert.ok((await counts.undoStockSync((await counts.previewUndoStockSync(original.id)).preview)).success);
+  assert.equal(await stock('recombine'), 47);
+  const { preview } = await counts.previewStockSync(entry.id);
+  assert.equal(preview.blockedReason, null);
+  assert.equal(preview.after, 45);
+  assert.ok((await counts.applyStockSync(preview)).success);
+  assert.equal(await stock('recombine'), 45);
   assert.equal((await recent('recombine')).quantity, 48);
+});
+
+test('Sıfıra eşitlenen sayım düzenlense bile gün ve ürün listelerinde kilitli kalır', async () => {
+  await fixture('sync-zero', 12);
+  const original = await syncItem('sync-zero', 0);
+  const previous = await recent('sync-zero');
+  const edit = await counts.updateStockCount({ entryId: previous.id, revision: previous.revision, quantity: 9 });
+  assert.equal(edit.entry.matchedQuantity, 0);
+  const daily = (await counts.getStockCountReport(original.day)).entries.find(r => r.id === previous.id);
+  const products = (await counts.getProductCounts('sync-zero')).entries;
+  assert.equal(daily.matchedQuantity, 0);
+  assert.equal(products[0].matchedQuantity, 0);
+  const { preview } = await counts.previewStockSync(previous.id);
+  assert.match(preview.blockedReason, /daha önce eşitlendi/);
+  assert.equal((await counts.applyStockSync({ ...preview, blockedReason: null })).success, false);
+  assert.equal((await counts.getStockSyncHistory('sync-zero')).entries.length, 1);
+  assert.equal(await stock('sync-zero'), 0);
 });
 
 test('Geçmiş sekmelerinin eşzamanlı istekleri kendi listelerini ve arama sonuçlarını döndürür', async () => {
@@ -467,4 +491,79 @@ test('Sayılmayanlar listesi kodu olmayanları da kapsar ve sayfalar arasında �
   assert.equal(new Set([...first.entries, ...second.entries].map(item => item.id)).size, 61);
   const [expected] = await db`SELECT count(*)::int AS n FROM items i LEFT JOIN stock_counts s ON s.item_id=i.id WHERE s.id IS NULL`;
   assert.equal((await counts.getUncountedItems()).total, expected.n);
+});
+
+async function batchEntry(day, id, quantity, stockAtCount = 10) {
+  await fixture(id, stockAtCount);
+  await db`INSERT INTO stock_counts(id,count_day,item_id,item_name,quantity,stock_at_count,created_at)
+      SELECT ${id}, ${day}, id, name, ${quantity}, quantity, now() - interval '1 day' FROM items WHERE id=${id}`;
+}
+
+test('Gün önizlemesi pasif, uyumlu ve sorunlu kayıtları ayırır. Tekrar sayımda son kayıt, birleşikte ortak kayıt işlenir', async () => {
+  const day = '2024-04-01';
+  for(const [id,qty] of [['plus',14],['minus',7],['aligned',10],['done',16],['missing',12],['bad',1]]) {
+    await batchEntry(day,'batch-'+id,qty);
+  }
+  await db`UPDATE stock_counts SET additions='[{"day":"2024-04-02","at":"2024-04-02T11:00:00Z","before":10,"quantity":4}]'::jsonb WHERE id='batch-plus'`;
+  await db`INSERT INTO stock_counts(id,count_day,item_id,quantity,stock_at_count,created_at)
+           VALUES ('batch-earlier',${day},'batch-minus',90,10,now()-interval '2 days')`;
+  await db`UPDATE stock_counts SET stock_at_count=NULL WHERE id='batch-missing'`;
+  await move('batch-plus','IN',5);
+  await move('batch-minus','OUT',2);
+  await move('batch-bad','OUT',2);
+  assert.ok((await counts.applyStockSync((await counts.previewStockSync('batch-done')).preview)).success);
+  const planFor = async (d=day) => (await counts.previewDailySync(d)).plan;
+  const pending = async (d=day) => (await counts.getStockCountDays()).days.find(r=>r.day===d).pendingCount;
+  const plan=await planFor();
+  assert.equal(plan.synced,1);
+  assert.equal(plan.aligned,1);
+  assert.equal(plan.skipped.length,3);
+  assert.equal(await pending(),2);
+  assert.equal(await pending('2024-04-02'),1);
+  assert.deepEqual(plan.ready.map(r=>[r.entryId,r.before,r.after]),[['batch-minus',8,5],['batch-plus',15,19]]);
+  assert.equal((await counts.applyDailySync(day,plan.ready.slice(0,1),'all')).success,false);
+  assert.equal((await counts.applyDailySync(day,[plan.ready[0],plan.ready[0]],'selected')).success,false);
+  assert.equal((await counts.applyDailySync('2024-04-02',plan.ready,'all')).success,false);
+  assert.equal((await counts.applyDailySync(day,plan.ready.slice(0,1),'selected')).applied,1);
+  assert.equal(await stock('batch-minus'),5);
+  assert.equal(await stock('batch-plus'),15);
+  assert.equal(await pending(),1);
+  const {ready}=await planFor();
+  const pair=await Promise.all([counts.applyDailySync(day,ready,'all'),counts.applyDailySync(day,ready,'all')]);
+  assert.equal(pair.filter(r=>r.success).length,1);
+  assert.equal(await stock('batch-plus'),19);
+  assert.equal(await pending(),0);
+  assert.equal(await pending('2024-04-02'),0);
+  assert.equal((await planFor()).synced,3);
+  assert.equal((await counts.previewStockSync('batch-plus')).preview.blockedReason.includes('eşitlendi'),true);
+  const history=(await counts.getStockSyncHistory('batch-plus')).entries;
+  assert.equal(history.length,1);
+  assert.ok((await counts.undoStockSync((await counts.previewUndoStockSync(history[0].id)).preview)).success);
+  assert.equal(await stock('batch-plus'),15);
+  assert.equal(await pending(),1);
+  assert.equal(await pending('2024-04-02'),1);
+});
+
+test('Toplu onayda değişmiş stok, oynanmış değer veya geçmiş yazma hatası tüm işlemi iptal eder', async (t) => {
+  const day='2024-04-03';
+  await batchEntry(day,'atomic-a',20);
+  await batchEntry(day,'atomic-b',0);
+  const preview=async()=> (await counts.previewDailySync(day)).plan.ready;
+  const stale=await preview();
+  await move('atomic-b','IN',2);
+  assert.equal((await counts.applyDailySync(day,stale,'all')).success,false);
+  const current=await preview();
+  assert.equal((await counts.applyDailySync(day,[current[0],{...current[1],after:900}],'all')).success,false);
+  await db`ALTER TABLE stock_reconciliations ADD CONSTRAINT batch_failure CHECK (item_id <> 'atomic-b')`;
+  const errors=t.mock.method(console,'error',()=>{});
+  assert.equal((await counts.applyDailySync(day,current,'all')).success,false);
+  assert.match(String(errors.mock.calls[0].arguments[1]),/batch_failure/);
+  assert.equal(await stock('atomic-a'),10);
+  assert.equal(await stock('atomic-b'),12);
+  assert.equal((await counts.getStockSyncHistory('atomic-')).entries.length,0);
+  await db`ALTER TABLE stock_reconciliations DROP CONSTRAINT batch_failure`;
+  assert.equal((await counts.applyDailySync(day,current,'all')).applied,2);
+  assert.equal(await stock('atomic-a'),20);
+  assert.equal(await stock('atomic-b'),2);
+  assert.equal((await counts.getStockSyncHistory('atomic-')).entries.length,2);
 });

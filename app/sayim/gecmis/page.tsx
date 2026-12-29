@@ -28,7 +28,19 @@ export default function GecmisSayimlarPage() {
                   <CalendarDays className="size-5" />
                 </span>
                 <div className="min-w-0 flex-1">
-                  <div className="font-semibold leading-snug text-white">{formatCountDay(day.day)}</div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="font-semibold leading-snug text-white">{formatCountDay(day.day)}</span>
+                    {day.pendingCount > 0 ? (
+                      <span className="rounded-md bg-amber-400/10 px-2 py-1 text-xs font-medium text-amber-300">
+                        {formatCountNumber(day.pendingCount)} eşitlenmemiş sayım
+                      </span>
+                    ) : !day.skippedCount && (
+                      <span className="text-xs text-emerald-400">Bekleyen eşitleme yok</span>
+                    )}
+                    {day.skippedCount > 0 && (
+                      <span className="text-xs text-zinc-400">{formatCountNumber(day.skippedCount)} kayıt işlem dışı</span>
+                    )}
+                  </div>
                   <div className="mt-1 text-sm text-zinc-400 tabular-nums">
                     {formatCountNumber(day.productCount)} ürün · {formatCountNumber(day.entryCount)} kayıt ·{' '}
                     {formatCountNumber(day.totalQuantity)} adet
